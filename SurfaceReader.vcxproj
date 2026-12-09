@@ -237,6 +237,7 @@
     <ClInclude Include=".\MIDI.h" />
     <ClInclude Include=".\MIDIDialog.h" />
     <ClInclude Include=".\MIDISurface.h" />
+    <ClInclude Include=".\MIDIRouting.h" />
     <ClInclude Include=".\MIDIWidget.h" />
     <ClInclude Include=".\NewSurfaceDialog.h" />
     <ClInclude Include=".\nvdaController.h" />

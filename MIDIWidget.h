@@ -16,6 +16,7 @@
 #include "SRConstants.h"
 #include "RBException.h"
 #include "MIDI.h"
+#include "MIDIRouting.h"
 
 #include <rtmidi/RtMidi.h>
 
@@ -329,26 +330,14 @@ void SetWidgetMode( Mode NewMode)
 	return;
 }
 
-// Port names
-// On Windows, RtMidi adds a space and the port's current number to each name, so that
-// identical devices get different names, for example "loopMIDI Port 2".
-// Remove that suffix so a port can still be recognised after Windows renumbers the ports.
-static std::string BaseMIDIPortName( const std::string & strName, int nPortID)
+// The surface's ports as names to compare when checking for MIDI loops
+SurfaceRoute GetRoute()
 {
-#ifdef __WINDOWS__
-if (nPortID >= 0)
-{
-std::string strSuffix = " " + std::to_string( nPortID);
-
-if ((strName.size() > strSuffix.size())
-	&& (strName.compare( strName.size() - strSuffix.size(), strSuffix.size(), strSuffix) == 0))
-{
-return strName.substr( 0, strName.size() - strSuffix.size());
-}
-}
-#endif
-
-return strName;
+return MakeSurfaceRoute( wstrWidgetName,
+	strHardwareInPortName, nHardwareInPortID,
+	strHardwareOutPortName, nHardwareOutPortID,
+	strDisplayInPortName, nDisplayInPortID,
+	strDisplayOutPortName, nDisplayOutPortID);
 }
 
 

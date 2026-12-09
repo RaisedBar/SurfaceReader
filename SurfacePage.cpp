@@ -6,6 +6,7 @@
 
 
 #include "SurfacePage.h"
+#include "MIDIRouting.h"
 
 
 SurfacePage::SurfacePage( wxWizard * wizParent, const wxString & title, bool blnPickProtocol, boost::shared_ptr<SurfaceParameters> pSurfaceParameters, boost::shared_ptr<ProtocolCollection> pProtocols)
@@ -261,6 +262,26 @@ if (wstrError.empty() == false)
 
 wstrError.append( wstrInvalidHwOutError);
 }
+}
+
+// Ports that would create a MIDI loop
+SurfaceRoute myRoute = MakeSurfaceRoute( txtSurfaceName->GetValue().ToStdWstring(),
+	strHardware_MIDIInName, nHardware_MIDIIn,
+	strHardware_VirtualMIDIOutName, nHardware_VirtualMIDIOut,
+	strDisplay_VirtualMIDIInName, nDisplay_VirtualMIDIIn,
+	strDisplay_MIDIOutName, nDisplay_MIDIOut);
+std::vector <std::string> vLoops = FindSurfaceLoops( myRoute);
+
+if (vLoops.empty() == false)
+{
+blnResult = false;
+
+if (wstrError.empty() == false)
+{
+	wstrError.append( wstrNewLine);
+}
+
+wstrError.append( wxString::FromUTF8( strLoopChosenPorts + "\n\n" + JoinRoutingProblems( vLoops)).ToStdWstring());
 }
 
 if (blnResult == false)
