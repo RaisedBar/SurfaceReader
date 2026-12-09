@@ -3026,8 +3026,9 @@ if ((pMySurface->GetWidgetMode() == ID_LIVE_MODE)
 {
 	pMySurface->SendHardwareMessage( message);
 }			
-		// pMySurface->AnalyseHardwareMessage( * message);    
-SpeechQ.dispatch([=] {pMySurface->AnalyseHardwareMessage(*message); });
+// Analyse a copy: RtMidi reuses the message buffer once this callback returns
+std::vector <unsigned char> vMessage = * message;
+SpeechQ.dispatch([pMySurface, vMessage] {pMySurface->AnalyseHardwareMessage( vMessage); });
 }
 
 
@@ -3040,8 +3041,10 @@ strLog.append( BytesToHex( * message));
 pMySurface->LogIt( strLog);
 
 pMySurface->SendDisplayMessage( message);
-			// pMySurface->AnalyseDisplayMessage( * message);    
-SpeechQ.dispatch([=] {pMySurface->AnalyseDisplayMessage(*message); });
+
+// Analyse a copy: RtMidi reuses the message buffer once this callback returns
+std::vector <unsigned char> vMessage = * message;
+SpeechQ.dispatch([pMySurface, vMessage] {pMySurface->AnalyseDisplayMessage( vMessage); });
 }
 
 
