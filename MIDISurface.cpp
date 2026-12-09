@@ -2650,11 +2650,12 @@ else   // Compound message = RPN, NRPN or bank select
 }
 
 
-void MIDISurface::SendHardwareMessage( std::vector <unsigned char> * pMessage)
+void MIDISurface::SendHardwareMessage( std::vector <unsigned char> * pMessage, int nGeneration)
 {
 try
 	{
 		m_HardwareMIDIOut->sendMessage( pMessage);
+myLoopGuard.Sent( *pMessage, MIDILoopGuard::HardwarePath, MIDILoopGuard::Clock::now(), nGeneration);
 }
 catch ( RtMidiError &errMsg)
 {
@@ -2666,13 +2667,14 @@ myWorker.Post( [this, strLog, vFailed] { LogIt( strLog + BytesToHex( vFailed)); 
 }
 
 
-void MIDISurface::SendDisplayMessage( std::vector <unsigned char> * pMessage)
+void MIDISurface::SendDisplayMessage( std::vector <unsigned char> * pMessage, int nGeneration)
 {
 try
 	{
 		// This used to Sleep( 10) before every message from the DAW to the surface, which made the
 		// display traffic fall further and further behind
 m_DisplayMIDIOut->sendMessage( pMessage);
+myLoopGuard.Sent( *pMessage, MIDILoopGuard::DisplayPath, MIDILoopGuard::Clock::now(), nGeneration);
 }
 catch ( RtMidiError &errMsg)
 {
@@ -2739,6 +2741,52 @@ void MIDISurface::SetProtocolName( std::wstring wstrNewProtocolName)
 }
 
 	
+
+// Check a received message for a MIDI loop.
+// Returns false if the message must be dropped, because forwarding is paused.
+bool MIDISurface::CheckReceivedMessage( const std::vector <unsigned char> & vMessage, MIDILoopGuard::Path myPath, int & nGeneration)
+{
+MIDILoopGuard::Verdict myVerdict = myLoopGuard.Received( vMessage, myPath, MIDILoopGuard::Clock::now(), nGeneration);
+
+if (myVerdict == MIDILoopGuard::Forward)
+{
+return true;
+}
+
+if ((myVerdict == MIDILoopGuard::LoopFound) || (myVerdict == MIDILoopGuard::FloodFound))
+{
+std::wstring wstrMessage = (myVerdict == MIDILoopGuard::LoopFound) ? wstrLoopFoundStart : wstrFloodFoundStart;
+wstrMessage.append( GetSurfaceName());
+wstrMessage.append( (myVerdict == MIDILoopGuard::LoopFound) ? wstrLoopFoundEnd : wstrFloodFoundEnd);
+wstrMessage.append( wstrForwardingPaused);
+
+std::string strLog = "Forwarding paused: ";
+strLog.append( (myVerdict == MIDILoopGuard::LoopFound) ? "MIDI loop, last message " : "message flood, last message ");
+strLog.append( BytesToHex( vMessage));
+
+// Log and speak on the worker, like the rest of this surface's logging, to keep the MIDI thread free
+myWorker.Post( [this, strLog, wstrMessage]
+{
+	LogIt( strLog);
+	Speak( wstrMessage, true);
+});
+}
+
+return false;
+}
+
+
+bool MIDISurface::IsForwardingPaused()
+{
+return myLoopGuard.IsPaused();
+}
+
+
+void MIDISurface::ResumeForwarding()
+{
+myLoopGuard.Resume();
+}
+
 
 bool MIDISurface::StopHardwareProcessing()
 {
@@ -2929,12 +2977,19 @@ void DisplayCallback(double deltatime, std::vector< unsigned char > *message, vo
 
 void MIDISurface::OnHardwareMessage( std::vector <unsigned char> * pMessage)
 {
+	// Drop the message if forwarding is paused because of a MIDI loop
+	int nGeneration = 0;
+	if (CheckReceivedMessage( *pMessage, MIDILoopGuard::HardwarePath, nGeneration) == false)
+	{
+		return;
+	}
+
 	// Pass the message along to the DAW first
 	Mode myMode = GetWidgetMode();
 	if ((myMode == ID_LIVE_MODE)
 		|| (myMode == ID_CONFIG_MODE))
 	{
-		SendHardwareMessage( pMessage);
+		SendHardwareMessage( pMessage, nGeneration);
 	}
 
 	// Then queue a copy: RtMidi reuses its buffer once this returns
@@ -2949,7 +3004,14 @@ void MIDISurface::OnHardwareMessage( std::vector <unsigned char> * pMessage)
 
 void MIDISurface::OnDisplayMessage( std::vector <unsigned char> * pMessage)
 {
-	SendDisplayMessage( pMessage);
+	// Drop the message if forwarding is paused because of a MIDI loop
+	int nGeneration = 0;
+	if (CheckReceivedMessage( *pMessage, MIDILoopGuard::DisplayPath, nGeneration) == false)
+	{
+		return;
+	}
+
+	SendDisplayMessage( pMessage, nGeneration);
 
 	std::vector <unsigned char> vMessage = *pMessage;
 	myWorker.Post( [this, vMessage]

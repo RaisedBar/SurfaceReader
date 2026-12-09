@@ -187,6 +187,7 @@
     <ClInclude Include=".\MidiServices.h" />
     <ClInclude Include=".\UiStyle.h" />
     <ClInclude Include=".\AppSettings.h" />
+    <ClInclude Include=".\MIDIRouting.h" />
     <ClInclude Include=".\MIDIWidget.h" />
     <ClInclude Include=".\NewSurfaceDialog.h" />
     <ClInclude Include=".\nvdaController.h" />

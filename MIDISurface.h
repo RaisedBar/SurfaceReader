@@ -287,12 +287,17 @@ MIDISurface(SurfaceFrame * parent, ActiveProduct apProduct, SurfaceParameters * 
 void FlushLog();
 void AnalyseDisplayMessage(std::vector <unsigned char> vBytes);
 void AnalyseHardwareMessage(std::vector <unsigned char> vBytes);
-void SendHardwareMessage( std::vector <unsigned char> * pMessage);
-void SendDisplayMessage( std::vector <unsigned char> * pMessage);
+void SendHardwareMessage( std::vector <unsigned char> * pMessage, int nGeneration = 0);
+void SendDisplayMessage( std::vector <unsigned char> * pMessage, int nGeneration = 0);
 // Called on RtMidi's input threads: forward the message, then queue a copy for the worker.
 // Nothing else happens on these threads, so MIDI traffic is never held up.
 void OnHardwareMessage( std::vector <unsigned char> * pMessage);
 void OnDisplayMessage( std::vector <unsigned char> * pMessage);
+
+// MIDI loop protection
+bool CheckReceivedMessage( const std::vector <unsigned char> & vMessage, MIDILoopGuard::Path myPath, int & nGeneration);
+bool IsForwardingPaused();
+void ResumeForwarding();
 
 std::string GetSurfaceID();
 			std::wstring GetSurfaceName();
@@ -467,6 +472,9 @@ unsigned int nWorkerProtocolRevision = 0;
 unsigned int nWorkerAppsRevision = 0;
 // For WhenSettled: which message of each moving control is the latest (worker thread only)
 SettleGate mySettleGate;
+
+// Pauses forwarding when MIDI messages loop back. Used on the MIDI input threads.
+MIDILoopGuard myLoopGuard;
 
 // Runs this surface's message analysis, logging and speech, in order. Declared last so that it is
 // destroyed first; the destructor also stops it before anything it uses is freed.

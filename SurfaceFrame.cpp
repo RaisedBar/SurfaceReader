@@ -370,6 +370,7 @@ EditMenu->Append( ID_EditCloneAppConfig, wstrEditCloneAppConfig);
 SurfaceMenu->Append( ID_SurfaceAdd, wstrSurfaceAdd);
 SurfaceMenu->Append( ID_SurfaceLoadAppConfig, wstrSurfaceLoadAppConfig);
 SurfaceMenu->Append( ID_SurfaceDisplayReport, wstrSurfaceDisplayReport);
+SurfaceMenu->Append( ID_SurfaceResumeForwarding, wstrSurfaceResumeForwarding);
 
 SurfaceMenu->AppendSeparator();
 	
@@ -525,8 +526,78 @@ void SurfaceFrame::ClearDisplays()
 }
 
 
+// Explain why the ports just chosen can't be used
+static void ShowChosenPortLoops( const std::vector <std::string> & vLoops)
+{
+std::string strMessage = strLoopChosenPorts + "\n\n" + JoinRoutingProblems( vLoops) + "\n\n" + strLoopChooseAgain;
+wxMessageBox( wxString::FromUTF8( strMessage), wstrMIDILoopTitle, wxOK | wxICON_ERROR);
+}
+
+
+// Resume forwarding for every surface that paused it because of a MIDI loop
+void SurfaceFrame::OnSurfaceResumeForwarding( wxCommandEvent& event)
+{
+std::wstring wstrResumed;
+
+for (SurfacePointer pSurface : SurfacePointers)
+{
+if (pSurface->IsForwardingPaused())
+{
+pSurface->ResumeForwarding();
+
+if (wstrResumed.empty() == false)
+{
+wstrResumed.append( L", ");
+}
+
+wstrResumed.append( pSurface->GetSurfaceName());
+}
+}
+
+if (wstrResumed.empty())
+{
+wxMessageBox( wstrForwardingNotPaused, wstrForwardingResumedTitle, wxOK | wxICON_INFORMATION);
+}
+else
+{
+wxMessageBox( wstrForwardingResumed + wstrResumed + L".", wstrForwardingResumedTitle, wxOK | wxICON_INFORMATION);
+}
+}
+
+
+std::vector <SurfaceRoute> SurfaceFrame::OtherSurfaceRoutes( SurfacePointer pMySurface)
+{
+std::vector <SurfaceRoute> vRoutes;
+
+for (SurfacePointer pOther : SurfacePointers)
+{
+if (pOther != pMySurface)
+{
+vRoutes.push_back( pOther->GetRoute());
+}
+}
+
+return vRoutes;
+}
+
+
 bool SurfaceFrame::OpenSurfacePorts( SurfacePointer pMySurface)
 		{
+// Refuse to open ports that would create a MIDI loop, within this surface or with another one
+std::vector <std::string> vLoops = FindRoutingProblems( pMySurface->GetRoute(), OtherSurfaceRoutes( pMySurface));
+
+if (vLoops.empty() == false)
+{
+std::string strName( wxString( pMySurface->GetSurfaceName()).ToUTF8().data());
+std::string strMessage = strLoopPortsNotOpenedStart + strName + strLoopPortsNotOpenedEnd
+	+ "\n\n" + JoinRoutingProblems( vLoops) + "\n\n" + strLoopChooseOtherPorts;
+wxMessageBox( wxString::FromUTF8( strMessage), wstrMIDILoopTitle, wxOK | wxICON_ERROR);
+return false;
+}
+
+// New ports start without any loop history
+pMySurface->ResumeForwarding();
+
 bool blnResult = true;
 
 #ifdef __WINDOWS__
@@ -545,7 +616,7 @@ strReportTitle.append( pMySurface->GetLabel());
 strReportTitle.append( strSpacedColon);
 strReportTitle.append( strNewLine);
 
-						if (pMySurface->OpenDisplayThru( pMySurface->GetDisplayInID(), pMySurface->GetDisplayOutID()) == false)
+						if (pMySurface->OpenDisplayThru() == false)
 							{
 // Gather error messages to form an overall error report
 strErrors.append( GetPortErrorReport( pMySurface));
@@ -553,7 +624,7 @@ pMySurface->ClearPortErrors();
 blnResult = false;
 	}
 	
-	if (pMySurface->OpenHardwareThru( pMySurface->GetHardwareInID(), pMySurface->GetHardwareOutID()) == false)
+	if (pMySurface->OpenHardwareThru() == false)
 												{
 // Gather error messages to form an overall error report
 strErrors.append( GetPortErrorReport( pMySurface));
@@ -563,7 +634,7 @@ blnResult = false;
 		
 if (blnResult == false)
 	{
-		wxMessageBox( strReportTitle.append( strErrors), wstrErrorTitle, wxOK | wxICON_ERROR);	
+		wxMessageBox( strReportTitle.append( wxString::FromUTF8( strErrors)), wstrErrorTitle, wxOK | wxICON_ERROR);	
 			}
 
 			return blnResult;
@@ -765,7 +836,7 @@ strReportTitle.append( strNewLine);
 std::string strErrors = GetPortErrorReport( SurfacePointers.at( i));
 SurfacePointers.at( i)->ClearPortErrors();
 
-wxMessageBox( strReportTitle.append( strErrors), wstrErrorTitle, wxOK | wxICON_ERROR);	
+wxMessageBox( strReportTitle.append( wxString::FromUTF8( strErrors)), wstrErrorTitle, wxOK | wxICON_ERROR);	
 }  // end if errors
 else   // Enable processing
 {
@@ -1664,8 +1735,6 @@ lbxSurfaces->Append( SurfacePointers.back()->GetSurfaceName());
 // Update the status bar for testing
 UpdateStatusBar();
 
-		// Activate the new surface
-OpenSurfacePorts( SurfacePointers.back());
 	SaveSurfaces();
 	}  // end if protocol name is unique
 	}   // if OK button
@@ -2359,7 +2428,14 @@ CloseSurfacePorts( SurfacePointers.at( nMySelection));
 int nDIn = SurfacePointers.at( nMySelection)->GetDisplayInID();
 int nDOut = SurfacePointers.at( nMySelection)->GetDisplayOutID();
 
-// Display MIDI dialog to get new ports
+// Display MIDI dialog to get new ports, asking again if they would create a MIDI loop
+SurfacePointer pSurface = SurfacePointers.at( nMySelection);
+bool blnAsking = true;
+
+while (blnAsking)
+{
+blnAsking = false;
+
 #ifdef __WINDOWS__ 
 MIDIDialog * dlgDisplaySetup = new MIDIDialog( wstrDisplaySetupTitle, nDIn, nDOut);
 #else
@@ -2373,19 +2449,35 @@ nDOut = dlgDisplaySetup->GetSelectedOutput();
 
 if ((nDIn>= 0) && (nDOut>= 0))
 {
+std::string strIn = dlgDisplaySetup->GetSelectedInputName();
+std::string strOut = dlgDisplaySetup->GetSelectedOutputName();
+SurfaceRoute myRoute = MakeSurfaceRoute( pSurface->GetSurfaceName(),
+	pSurface->GetHardwareInName(), pSurface->GetHardwareInID(),
+	pSurface->GetHardwareOutName(), pSurface->GetHardwareOutID(),
+	strIn, nDIn, strOut, nDOut);
+std::vector <std::string> vLoops = FindRoutingProblems( myRoute, OtherSurfaceRoutes( pSurface));
+
+if (vLoops.empty())
+{
 	// Set new ports for the selected surface
-SurfacePointers.at( nMySelection)->SetDisplayInID( nDIn);
-	SurfacePointers.at( nMySelection)->SetDisplayInName( dlgDisplaySetup->GetSelectedInputName());
-	SurfacePointers.at( nMySelection)->SetDisplayOutID( nDOut);
-	SurfacePointers.at( nMySelection)->SetDisplayOutName( dlgDisplaySetup->GetSelectedOutputName());
+pSurface->SetDisplayInID( nDIn);
+pSurface->SetDisplayInName( strIn);
+pSurface->SetDisplayOutID( nDOut);
+pSurface->SetDisplayOutName( strOut);
+}
+else
+{
+ShowChosenPortLoops( vLoops);
+blnAsking = true;
+}
 	}  // end if valid port ID values
 }  // if MIDIDialog OK
 
-// Open the new ports 
-OpenSurfacePorts( SurfacePointers.at( nMySelection));
-
-// Tidy up
 dlgDisplaySetup->Destroy();
+}  // end while asking
+
+// Open the new ports 
+OpenSurfacePorts( pSurface);
 
 SaveSurfaces();
 }
@@ -2406,7 +2498,14 @@ return;
 int nHIn = SurfacePointers.at( nMySelection)->GetHardwareInID();
 int nHOut = SurfacePointers.at( nMySelection)->GetHardwareOutID();
 
-// Display MIDI dialog to get new ports
+// Display MIDI dialog to get new ports, asking again if they would create a MIDI loop
+SurfacePointer pSurface = SurfacePointers.at( nMySelection);
+bool blnAsking = true;
+
+while (blnAsking)
+{
+blnAsking = false;
+
 #ifdef __WINDOWS__ 
 MIDIDialog * dlgHardwareSetup = new MIDIDialog( wstrHardwareSetupTitle, nHIn, nHOut);
 #else
@@ -2420,19 +2519,35 @@ nHOut = dlgHardwareSetup->GetSelectedOutput();
 
 if ((nHIn>= 0) && (nHOut>= 0))
 {
+std::string strIn = dlgHardwareSetup->GetSelectedInputName();
+std::string strOut = dlgHardwareSetup->GetSelectedOutputName();
+SurfaceRoute myRoute = MakeSurfaceRoute( pSurface->GetSurfaceName(),
+	strIn, nHIn, strOut, nHOut,
+	pSurface->GetDisplayInName(), pSurface->GetDisplayInID(),
+	pSurface->GetDisplayOutName(), pSurface->GetDisplayOutID());
+std::vector <std::string> vLoops = FindRoutingProblems( myRoute, OtherSurfaceRoutes( pSurface));
+
+if (vLoops.empty())
+{
 	// Set new ports for the selected surface
-SurfacePointers.at( nMySelection)->SetHardwareInID( nHIn);
-	SurfacePointers.at( nMySelection)->SetHardwareInName( dlgHardwareSetup->GetSelectedInputName());
-	SurfacePointers.at( nMySelection)->SetHardwareOutID( nHOut);
-	SurfacePointers.at( nMySelection)->SetHardwareOutName( dlgHardwareSetup->GetSelectedOutputName());
+pSurface->SetHardwareInID( nHIn);
+pSurface->SetHardwareInName( strIn);
+pSurface->SetHardwareOutID( nHOut);
+pSurface->SetHardwareOutName( strOut);
+}
+else
+{
+ShowChosenPortLoops( vLoops);
+blnAsking = true;
+}
 	}  // end if valid port ID values
 }  // if MIDIDialog OK
 
-// Open the ports again
-OpenSurfacePorts( SurfacePointers.at( nMySelection));
+dlgHardwareSetup->Destroy();
+}  // end while asking
 
-// Tidy up
-dlgHardwareSetup->Destroy(); 
+// Open the ports again
+OpenSurfacePorts( pSurface);
 
 SaveSurfaces();
 }
@@ -3192,6 +3307,7 @@ EVT_MENU(ID_SurfaceProtocolProperties,  SurfaceFrame::OnSurfaceProtocolPropertie
 EVT_MENU(ID_SurfaceDelayProperties,  SurfaceFrame::OnSurfaceDelayProperties)
 EVT_MENU( ID_SurfaceRename, SurfaceFrame::OnSurfaceRename)    	
 EVT_MENU( ID_SurfaceRemove, SurfaceFrame::OnSurfaceRemove)    	
+EVT_MENU( ID_SurfaceResumeForwarding, SurfaceFrame::OnSurfaceResumeForwarding)
 EVT_MENU( ID_SurfaceDisplayReport, SurfaceFrame::OnSurfaceReport)    	
 
 EVT_MENU( ID_SurfaceModeLive,                 SurfaceFrame::OnSurfaceModeLive)

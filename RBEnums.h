@@ -93,6 +93,7 @@ ID_SurfaceModeID,
 ID_SurfaceModeScreenReader,
 ID_SurfaceModeConfig,
 ID_SurfaceDisplayReport,
+ID_SurfaceResumeForwarding,
 
 ID_VoiceMute,
 ID_VoiceSetup,
