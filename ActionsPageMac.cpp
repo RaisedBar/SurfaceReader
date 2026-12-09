@@ -8,7 +8,7 @@
 #include "ActionsPageMac.h"
 
 
-ActionsPage::ActionsPage(wxWizard * wizParent, const wxString & title, boost::shared_ptr <AppConfig> pAppConfig, boost::shared_ptr <SurfaceProtocol> pProtocol, boost::shared_ptr <RBSpeech> pSpeech)
+ActionsPage::ActionsPage(wxWizard * wizParent, const wxString & title, std::shared_ptr <AppConfig> pAppConfig, std::shared_ptr <SurfaceProtocol> pProtocol, std::shared_ptr <RBSpeech> pSpeech)
        : wxWizardPageSimple( wizParent),
 	pMyAppConfig( new AppConfig ()),
 	pMyProtocol( new SurfaceProtocol ()),
@@ -20,7 +20,7 @@ ActionsPage::ActionsPage(wxWizard * wizParent, const wxString & title, boost::sh
 
 	myControls = pMyAppConfig->GetHardwareControls();
 myOldActiveProduct =myActiveProduct;
-   pMySpeech->GetActiveProduct( myActiveProduct, myDolphinProduct);
+   pMySpeech->GetActiveProduct( myActiveProduct);
       
   wxPanel *myPanel = new wxPanel(this, -1);
     BuildDataView( myPanel);
@@ -28,14 +28,14 @@ myOldActiveProduct =myActiveProduct;
       const wxSizerFlags border = wxSizerFlags().DoubleBorder();
 
 // Buttons to control the tree
-		  btnAdd = new wxButton(myPanel, ID_ADD, wstrAddButtonName, wxDefaultPosition, wxSize(70, 30));
-btnRemove = new wxButton(myPanel, ID_DELETE, wstrRemove, wxDefaultPosition, wxSize(70, 30));
-btnReplicate = new wxButton(myPanel, ID_Replicate, wstrReplicateButtonName, wxDefaultPosition, wxSize(70, 30));
-btnRename = new wxButton(myPanel, ID_RENAME, wstrRenameButtonName, wxDefaultPosition, wxSize(70, 30));
-// btnActionProperties = new wxButton(myPanel, ID_PROPERTIES_BUTTON, wxstrPropertiesButtonName, wxDefaultPosition, wxSize(70, 30));
+		  btnAdd = new wxButton(myPanel, ID_ADD, wstrAddButtonName);
+btnRemove = new wxButton(myPanel, ID_DELETE, wstrRemove);
+btnReplicate = new wxButton(myPanel, ID_Replicate, wstrReplicateButtonName);
+btnRename = new wxButton(myPanel, ID_RENAME, wstrRenameButtonName);
+// btnActionProperties = new wxButton(myPanel, ID_PROPERTIES_BUTTON, wxstrPropertiesButtonName);
 btnUp = new wxButton(myPanel, ID_UP, 
-					 wstrUpButtonName, wxDefaultPosition, wxSize(70, 30));
-  btnDown = new wxButton(myPanel, ID_DOWN, wstrDownButtonName, wxDefaultPosition, wxSize(70, 30));
+					 wstrUpButtonName);
+  btnDown = new wxButton(myPanel, ID_DOWN, wstrDownButtonName);
 
   wxBoxSizer *hBoxButtons = new wxBoxSizer(wxHORIZONTAL);
 hBoxButtons->Add( btnRename, 0, wxEXPAND);
@@ -492,19 +492,9 @@ if (wstrName.compare( wstrSA) == 0)
 		return ID_SYSTEMACCESS;
 	}
 	
-if (wstrName.compare( wstrWE) == 0)
-{
-		return ID_WindowEyes;
-	}
-	
 if (wstrName.compare( wstrNVDA) == 0)
 {
 		return ID_NVDA;
-	}
-	
-if (wstrName.compare( wstrDolphin) == 0)
-{
-		return ID_DOLPHIN;
 	}
 	
 return myProduct;
@@ -765,9 +755,8 @@ vFailedActions = 		mySurfaceActions.DeleteScreenReaderActionTypes();
 		// Iterate through the available products
 		wxDataViewItem myProductNode = GetFirstChild( myNode); 
 
-for  (unsigned int i =ID_JAWS; i <= ID_MAC; i++)
+for (ActiveProduct myTargetProduct : arrActionProducts)
 {
-ActiveProduct myTargetProduct = static_cast<ActiveProduct>( i); 	
 
 if (myTargetProduct != myProduct)
 	{
@@ -1409,27 +1398,21 @@ case ID_SYSTEMACCESS:
 	}
 	break;
 
-case ID_WindowEyes:
-	{
-		return wstrWE;
-	}
-	break;
-
 case ID_NVDA:
 	{
 		return wstrNVDA;
 	}
 	break;
 
-case ID_DOLPHIN:
-{
-		return wstrDolphin;
-	}
-	break;
-
 case ID_MAC:
 {
 return wstrMac;
+	}
+break;
+
+case ID_NARRATOR:
+{
+return wstrNarrator;
 	}
 break;
 

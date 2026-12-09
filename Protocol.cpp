@@ -225,7 +225,7 @@ if (nEnd > 0)
 		{
 lValue = boost::lexical_cast <long> (strValue);
 }
-catch(bad_lexical_cast &)
+catch(boost::bad_lexical_cast &)
 {
 std::string strVariable = "strValue = ";
 	wxMessageBox( strVariable.append( strValue), wstrErrorTitle, wxOK | wxICON_ERROR);
@@ -235,7 +235,7 @@ try
 	{
 		lMin = boost::lexical_cast <long> (strMin);
 }
-catch(bad_lexical_cast &)
+catch(boost::bad_lexical_cast &)
 {
 std::string strVariable = "strMin = ";
 	wxMessageBox( strVariable.append( strMin), wstrErrorTitle, wxOK | wxICON_ERROR);
@@ -245,7 +245,7 @@ try
 	{
 		lMax = boost::lexical_cast <long> (strMax);
 }
-catch(bad_lexical_cast &)
+catch(boost::bad_lexical_cast &)
 {
 std::string strVariable = "strMax = ";
 		wxMessageBox( strVariable.append( strMax), wstrErrorTitle, wxOK | wxICON_ERROR);
@@ -297,6 +297,47 @@ for (it = DisplayMessages.begin(); it != DisplayMessages.end(); it++)
 }
 
 return myDisplayNames;
+}
+
+
+std::string SurfaceProtocol::GetGlobalStatesHash()
+{
+	if ((strGlobalStatesHash.empty() == false) && (DisplayMessages.find( strGlobalStatesHash) != DisplayMessages.end()))
+	{
+		return strGlobalStatesHash;
+	}
+
+	if (DisplayMessages.empty())
+	{
+		return std::string();
+	}
+
+	return DisplayMessages.begin()->first;
+}
+
+
+std::wstring SurfaceProtocol::GetLEDStateName( std::string strHash, std::vector <unsigned char> vState)
+{
+	std::map <std::string, DisplayDefinition>::iterator it = DisplayMessages.find( strHash);
+
+	if ((it != DisplayMessages.end()) && (it->second.GetStateCount() > 0))
+	{
+		return it->second.GetState( vState);
+	}
+
+	if (IsUsingGlobalStates())
+	{
+		std::map <std::string, DisplayDefinition>::iterator itGlobal = DisplayMessages.find( GetGlobalStatesHash());
+
+		if (itGlobal != DisplayMessages.end())
+		{
+			return itGlobal->second.GetState( vState);
+		}
+	}
+
+	// No names: the value itself
+	MessageDefinition myUnnamed;
+	return myUnnamed.GetState( vState);
 }
 
 

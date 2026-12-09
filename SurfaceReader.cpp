@@ -4,10 +4,11 @@
 
 
 #include "SurfaceReader.h"
-#include "DispatchQueue.h"
+#include "UiStyle.h"
+#include "AppSettings.h"
+#include "RBStringFuncs.h"
 
-// Queue to handle processing of messages - only creates 1 thread
-dispatch_queue SpeechQ(1);
+#include <wx/wizard.h>
 
 IMPLEMENT_APP( SurfaceReaderApp)
 
@@ -43,6 +44,10 @@ return false;
         wxMessageBox( wstrNoTaskBarSupportError, wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
     }
 
+    // Hand-edited settings, such as how long a fader must settle before it is announced
+	SeedDataFolder();
+	AppSettings::Load();
+
     // create the main application window
 mySurfaceFrame = new SurfaceFrame( wstrAppTitle, AllowEncryption);
 	
@@ -54,6 +59,22 @@ mySurfaceFrame->Show( true);
 
 // success: wxApp::OnRun() will be called which will enter the main message loop and the application will run. If we returned false here, the application would exit immediately.
     return true;
+}
+
+
+int SurfaceReaderApp::FilterEvent( wxEvent & event)
+{
+	// A dialog sends wxEVT_INIT_DIALOG as it is shown: give it the standard spacing and size it to fit.
+	// Wizards size themselves around their pages, so their spacing is applied before they run.
+	if (event.GetEventType() == wxEVT_INIT_DIALOG)
+	{
+		wxDialog * pDialog = wxDynamicCast( event.GetEventObject(), wxDialog);
+		if ((pDialog != nullptr) && (wxDynamicCast( pDialog, wxWizard) == nullptr))
+		{
+			UiStyle::PrepareDialog( pDialog);
+		}
+	}
+	return Event_Skip;
 }
 
 

@@ -8,7 +8,7 @@
 #include "ActionsPageWin.h"
 
 
-ActionsPage::ActionsPage(wxWizard * wizParent, const wxString &title, boost::shared_ptr<AppConfig> pAppConfig, boost::shared_ptr<SurfaceProtocol> pProtocol, boost::shared_ptr<RBSpeech> pSpeech, boost::shared_ptr<JawsCacheType> pJawsCache)
+ActionsPage::ActionsPage(wxWizard * wizParent, const wxString &title, std::shared_ptr<AppConfig> pAppConfig, std::shared_ptr<SurfaceProtocol> pProtocol, std::shared_ptr<RBSpeech> pSpeech, std::shared_ptr<JawsCacheType> pJawsCache)
        : wxWizardPageSimple( wizParent),
 	   pMyAppConfig( new AppConfig()),
 pMyProtocol( new SurfaceProtocol()),
@@ -21,7 +21,7 @@ pMySpeech = pSpeech;
 pMyJawsCache = pJawsCache;
 myControls = pMyAppConfig->GetHardwareControls();
 myOldActiveProduct =myActiveProduct;
-   pMySpeech->GetActiveProduct( myActiveProduct, myDolphinProduct);
+   pMySpeech->GetActiveProduct( myActiveProduct);
   
   wxPanel *myPanel = new wxPanel(this, -1);
 // Tree of defined actions and parameters
@@ -42,13 +42,13 @@ wxBoxSizer *HBox1 = new wxBoxSizer(wxHORIZONTAL);
 HBox1->Add( wxActionsTree, 0, wxEXPAND);
 
 // Buttons to control the tree
-		  btnAdd = new wxButton(myPanel, ID_ADD, wstrAddButtonName, wxDefaultPosition, wxSize(70, 30));
-btnRemove = new wxButton(myPanel, ID_DELETE, wstrRemove, wxDefaultPosition, wxSize(70, 30));
-btnReplicate = new wxButton(myPanel, ID_Replicate, wstrReplicateButtonName, wxDefaultPosition, wxSize(70, 30));
-btnRename = new wxButton(myPanel, ID_RENAME, wstrRenameButtonName, wxDefaultPosition, wxSize(70, 30));
-// btnActionProperties = new wxButton(myPanel, ID_PROPERTIES_BUTTON, wstrPropertiesButtonName, wxDefaultPosition, wxSize(70, 30));
-btnUp = new wxButton(myPanel, ID_UP, wstrUpButtonName, wxDefaultPosition, wxSize(70, 30));
-  btnDown = new wxButton(myPanel, ID_DOWN, wstrDownButtonName, wxDefaultPosition, wxSize(70, 30));
+		  btnAdd = new wxButton(myPanel, ID_ADD, wstrAddButtonName);
+btnRemove = new wxButton(myPanel, ID_DELETE, wstrRemove);
+btnReplicate = new wxButton(myPanel, ID_Replicate, wstrReplicateButtonName);
+btnRename = new wxButton(myPanel, ID_RENAME, wstrRenameButtonName);
+// btnActionProperties = new wxButton(myPanel, ID_PROPERTIES_BUTTON, wstrPropertiesButtonName);
+btnUp = new wxButton(myPanel, ID_UP, wstrUpButtonName);
+  btnDown = new wxButton(myPanel, ID_DOWN, wstrDownButtonName);
 
   wxBoxSizer *hBoxButtons = new wxBoxSizer(wxHORIZONTAL);
 hBoxButtons->Add( btnRename, 0, wxEXPAND);
@@ -433,14 +433,14 @@ if (wstrName.compare( wstrNVDA) == 0)
 		return ID_NVDA;
 	}
 	
-if (wstrName.compare( wstrDolphin) == 0)
-{
-		return ID_DOLPHIN;
-	}
-	
 if (wstrName.compare( wstrMac) == 0)
 {
 		return ID_MAC;
+	}
+
+if (wstrName.compare( wstrNarrator) == 0)
+{
+		return ID_NARRATOR;
 	}
 	
 return myProduct;
@@ -713,9 +713,8 @@ vFailedActions = 		mySurfaceActions.DeleteScreenReaderActionTypes();
 		// Iterate through the available products
 		wxTreeItemId myProductNode = wxActionsTree->GetFirstChild( myNode, cookie); 
 
-for  (unsigned int i =ID_JAWS; i <= ID_MAC; i++)
+for (ActiveProduct myTargetProduct : arrActionProducts)
 {
-ActiveProduct myTargetProduct = static_cast<ActiveProduct>( i); 	
 
 if (myTargetProduct != myProduct)
 	{
@@ -1295,15 +1294,15 @@ case ID_NVDA:
 	}
 	break;
 
-case ID_DOLPHIN:
-{
-		return wstrDolphin;
-	}
-	break;
-
 case ID_MAC:
 {
 return wstrMac;
+}
+break;
+
+case ID_NARRATOR:
+{
+return wstrNarrator;
 }
 break;
 
@@ -1369,9 +1368,8 @@ for (it = myControls.begin(); it != myControls.end(); it++)
 	void ActionsPage::ListScreenReaders( wxTreeItemId wxtIDCurrentNode )
 	{
 // Create a child node for every available speech product
-for  (unsigned int i =ID_JAWS; i <= ID_MAC; i++)
+for (ActiveProduct myActiveProduct : arrActionProducts)
 {
-ActiveProduct myActiveProduct = static_cast<ActiveProduct>( i); 	
 wxTreeItemId wxtIDNewNode = wxActionsTree->AppendItem( wxtIDCurrentNode , GetActiveProductName( myActiveProduct));
 	ListModes( wxtIDNewNode);
 }

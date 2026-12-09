@@ -10,7 +10,8 @@
 #include <vector>
 #include <algorithm>
 #include <locale>
-#include <codecvt>
+
+#include "UiaAnnouncer.h"
 
 bool FindProcessByName(const wchar_t * wstrProcessName)
 {
@@ -34,13 +35,44 @@ bool FindProcessByName(const wchar_t * wstrProcessName)
 	return false;
 }
 
+// How long a screen reader check is trusted before Speak checks again.
+// Long enough that a burst of surface updates doesn't rescan, short enough that
+// starting or switching screen reader is picked up almost at once.
+const ULONGLONG nActiveProductCacheMs = 3000;
+
+
 RBSpeech::RBSpeech(void)
+	: blnHaveActiveProduct( false),
+	nActiveProductTime( 0),
+	hrActiveProduct( S_FALSE),
+	CachedProduct( ID_NONE),
+	pAnnouncer( new UiaAnnouncer()),
+	blnComInitialised( false),
+	blnComInitAttempted( false),
+	FShouldSpeak( S_OK),
+	JsdFileToStartProcessing( PROCESS_NO_FILE),
+	blnMuted( false)
 {
 }
 
 
 RBSpeech::~RBSpeech(void)
-{}
+{
+	// Release the JAWS object before COM is uninitialised
+	JawsAPI.Release();
+
+	if (blnComInitialised)
+	{
+		CoUninitialize();
+		blnComInitialised = false;
+	}
+}
+
+
+void RBSpeech::SetAnnounceWindow( HWND hWindow)
+{
+	pAnnouncer->SetWindow( hWindow);
+}
 	
 
 //JAWS specific private functions.
@@ -66,32 +98,62 @@ bool RBSpeech::IsJAWSActive()
 
 bool RBSpeech::LoadJAWSApi()
 {
-	bool result = false;
-	//first initialize com for the current thread.
-CoInitializeEx(0, COINIT_APARTMENTTHREADED); 
+	// Initialise COM once for this object, not on every call: each successful
+	// CoInitializeEx needs its own CoUninitialize, and only one was ever made.
+	if (blnComInitAttempted == false)
+	{
+		HRESULT hrInit = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+		// S_OK and S_FALSE both need a matching CoUninitialize. RPC_E_CHANGED_MODE means COM
+		// is already initialised differently on this thread: usable, but not ours to uninitialise.
+		blnComInitialised = SUCCEEDED( hrInit);
+		blnComInitAttempted = true;
+	}
+
+	// Reuse the JAWS object rather than creating a new one for every utterance
+	if (JawsAPI.p != NULL)
+	{
+		return true;
+	}
+
 //Now obtain an instance of the required co class.
 CComPtr<IDispatch> lpTDispatch;
 HRESULT hr= lpTDispatch.CoCreateInstance(_bstr_t(L"FreedomSci.JawsApi"));
 if (hr == S_OK)
 {
 	JawsAPI = lpTDispatch;
-	result = true;
+	return true;
 }
-return result;
+return false;
 }
 
 void RBSpeech::UnloadJAWSApi(void)
 {
-// Dolphin API always loaded, so must unload
-	this->UnloadDolphinApi();
+
 	//Release the JAWS API com object.
 	JawsAPI.Release();
-	//Now uninitialize com.
-	CoUninitialize();	
+	//Now uninitialize com, if this object initialised it.
+	if (blnComInitialised)
+	{
+		CoUninitialize();
+		blnComInitialised = false;
+	}
+	blnComInitAttempted = false;
 	return;
 }
+
+
+// True when a COM call failed because the server went away (for example JAWS was restarted)
+static bool IsComServerGone( HRESULT hr)
+{
+	return ((hr == RPC_E_DISCONNECTED)
+		|| (hr == CO_E_OBJNOTCONNECTED)
+		|| (hr == RPC_E_SERVER_DIED)
+		|| (hr == RPC_E_SERVER_DIED_DNE)
+		|| (hr == HRESULT_FROM_WIN32( RPC_S_SERVER_UNAVAILABLE))
+		|| (hr == HRESULT_FROM_WIN32( RPC_S_CALL_FAILED)));
+}
 	
-HRESULT RBSpeech::JAWSSpeak(wstring strText, BOOL blnSilence)
+HRESULT RBSpeech::JAWSSpeak(std::wstring strText, BOOL blnSilence)
 {
 	HRESULT hr =S_OK;
 	CComVariant vFunctionResult;
@@ -107,8 +169,23 @@ wstrFunctionCall.append( L", 1)");
 	//check to see that the message to be spoken actually contains some text.
 ExitOnTrue(strText.empty(), hr, __HRESULT_FROM_WIN32(ERROR_BAD_ARGUMENTS), "No text has been specified.");
 
+{
+	CComVariant vText( strText.c_str());
+	CComVariant vSilence( blnSilence);
 LoadJAWSApi();
-	hr 	= JawsAPI.Invoke2(_bstr_t(L"SayString"), &_variant_t(strText.c_str()), &_variant_t(blnSilence), &vFunctionResult);
+	hr 	= JawsAPI.Invoke2(_bstr_t(L"SayString"), &vText, &vSilence, &vFunctionResult);
+
+	if (IsComServerGone( hr))
+	{
+		// JAWS has been restarted since the object was created: make a new one and try once more
+		JawsAPI.Release();
+		if (LoadJAWSApi())
+		{
+			vFunctionResult.Clear();
+			hr = JawsAPI.Invoke2(_bstr_t(L"SayString"), &vText, &vSilence, &vFunctionResult);
+		}
+	}
+}
 	ExitOnFailure(hr, "Executing the JAWS SayString function returned a failure.");
 	ExitOnFalse(vFunctionResult.vt == VT_BOOL, hr, S_FALSE, "The JAWS SayString function should return a boolean.");
 	ExitOnFalse(vFunctionResult.boolVal, hr, S_FALSE, "The JAWS SayString function could not schedule the speech.");
@@ -129,7 +206,7 @@ LExit:
 	return hr;
 	}
 	
-HRESULT RBSpeech::JAWSBraille(wstring strText)
+HRESULT RBSpeech::JAWSBraille(std::wstring strText)
 { 
 HRESULT hr =S_OK;
 	CComVariant vFunctionResult;
@@ -154,20 +231,19 @@ HRESULT hReturnValue =S_OK;
 AvailableActionsType JawsActions;
 ActionCollectionType Actions;
 ActionCollectionTypeIterator NewEnd =Actions.begin();
-AvailableActionFieldsType Fields =boost::assign::map_list_of(L"Name", 0)(L"Synopsis", 1)(L"Description", 2)(L"Returns", 3)(L"Parameters", 4)(L"Category", 5)(L"Type", 6);
+AvailableActionFieldsType Fields = { {L"Name", 0}, {L"Synopsis", 1}, {L"Description", 2}, {L"Returns", 3}, {L"Parameters", 4}, {L"Category", 5}, {L"Type", 6} };
 ActionInfoType CurrentAction;
 std::vector<JawsFunction> AvailableJawsFunctions;
 std::wstring UserScriptFolder; 
 std::wstring SharedScriptFolder; 
 std::wstring DefaultScriptFile; 
 std::wstring ApplicationScriptFile; 
-std::experimental::filesystem::path JSDFile;
+fs::path JSDFile;
 			boost::property_tree::ptree IniTree; //used to store environment information.
 			std::wstring JAWSFunctionCallString =L"GetCurrentJAWSEnvironment(\"%s\")"; //used to hold the call to JAWS.
-			std::experimental::filesystem::path IniFile; //file to store the hsc information.
+			fs::path IniFile; //file to store the hsc information.
 			ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	hReturnValue =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hReturnValue, "No product is active.");
 				switch(CurrentProduct)
 			{
@@ -177,10 +253,10 @@ std::experimental::filesystem::path JSDFile;
 //Process files based on the enum.
 					int CurrentFileBeingProcessed;
 					std::wstring TestDir;
-		std::experimental::filesystem::path CurrentFile;
+		fs::path CurrentFile;
 					int FreedomScientificDirectoryPosition =-1;
 					std::vector<std::wstring> tokens;
-					std::experimental::filesystem::path applicationConfigDir;
+					fs::path applicationConfigDir;
 					hReturnValue = GetCommonAppDataPath(applicationConfigDir);
 					for(CurrentFileBeingProcessed =JsdFileToStartProcessing; CurrentFileBeingProcessed <=PROCESS_DEFAULT_SYSTEM_DEFAULT_FILE; CurrentFileBeingProcessed++)
 					{
@@ -229,7 +305,7 @@ if (JsdFileToStartProcessing ==CurrentFileBeingProcessed)
 	}
 else { //specifically set the file/path.
 	//obtain the current user path.
-	std::experimental::filesystem::path userConfigDir;
+	fs::path userConfigDir;
 	hReturnValue = GetCurrentUsersAppDataPath(userConfigDir);
 	TestDir = userConfigDir;
 	TestDir.append(L"\\");
@@ -282,7 +358,7 @@ else { //use hsc method.
 //now sort the function vector.
 //std::sort(AvailableJawsFunctions.begin(), AvailableJawsFunctions.end(), CompareJawsFunctions);
 //now iterate through and add to the vector.
-BOOST_FOREACH(JawsFunction j, AvailableJawsFunctions)
+for (JawsFunction j : AvailableJawsFunctions)
 {
 if (j.Type ==ID_TYPE_SCRIPT)
 {
@@ -342,10 +418,10 @@ LExit:
 return hr;
 }
 
-	bool RBSpeech::GetJAWSPath(std::experimental::filesystem::path& FileName)
+	bool RBSpeech::GetJAWSPath(fs::path& FileName)
 	{
 		bool blnReturnValue =false;
-		std::experimental::filesystem::path InternalPath;
+		fs::path InternalPath;
 		if (IsJAWSActive())
 		{ //JAWS is active.
 			//now obtain the JAWS window.
@@ -376,7 +452,7 @@ if (ProcessResult !=0)
 bool RBSpeech::IsJAWSRoaming()
 	{
 		bool blnReturnValue =false;
-		std::experimental::filesystem::path JAWSPath;
+		fs::path JAWSPath;
 		if (GetJAWSPath(JAWSPath) ==true)
 		{ //we have the jaws path.
 			JAWSPath.remove_filename();
@@ -429,29 +505,22 @@ if (MsiQueryProductStateW(L"c1093f38-9866-431e-a942-f786a1b8e8c0") ==INSTALLSTAT
 bool RBSpeech::LoadNVDAApi()
 {
 	HRESULT hr = S_OK;
-	BOOL bIsProcess64Bit = false;
 	if (NvdaDllApi.is_loaded())
 	{
 		return true;
 	}
-	
-	std::experimental::filesystem::path NVDADllFileName;
-	 hr =GetExecutablePath(NVDADllFileName); //assign the executable directory.
-	
-	hr = ProcWow64(::GetCurrentProcess(), &bIsProcess64Bit);
-	if (hr == S_FALSE)
+
+	fs::path NVDADllFileName;
+	 hr =GetExecutablePath(NVDADllFileName);
+	if (hr != S_OK)
 	{
 		return false;
 	}
+	// The DLL sits next to the executable. Without this the DLL name was appended to the
+	// executable's own path (...\SurfaceReader.exe\nvdaControllerClient64.dll), so NVDA never loaded.
+	NVDADllFileName.remove_filename();
 
-	if (bIsProcess64Bit)
-		{ //We are running on a 64-bit operating system--or at least as a 64-bit process.
-NVDADllFileName /=L"nvdaControllerClient64.dll";
-	}
-	else  //32-bit.
-			{
-			NVDADllFileName /=L"nvdaControllerClient32.dll";
-	}
+	NVDADllFileName /= L"nvdaControllerClient64.dll";
 
 			if (exists(NVDADllFileName))
 {
@@ -478,7 +547,7 @@ void RBSpeech::UnloadNVDAApi(void)
 return;
 }
 
-HRESULT RBSpeech::NVDASpeak(wstring strText, BOOL blnSilence)
+HRESULT RBSpeech::NVDASpeak(std::wstring strText, BOOL blnSilence)
 {
 	HRESULT hReturnValue =S_OK;
 	//check to see that the message to be spoken actually contains some text.
@@ -504,7 +573,7 @@ LExit:
 return hReturnValue;
 }
 	
-HRESULT RBSpeech::NVDABraille(wstring strText)
+HRESULT RBSpeech::NVDABraille(std::wstring strText)
 {
 HRESULT hReturnValue =S_OK;
 //check to see that the message to be brailled actually contains some text.
@@ -515,769 +584,8 @@ ExitOnTrue(strText.empty(), hReturnValue, __HRESULT_FROM_WIN32(ERROR_BAD_ARGUMEN
 		return hReturnValue;			
 }
 
-//Dolphin.
-//All dolphin functions for dolphin requires us to be 32-bit.
-
-bool RBSpeech::IsDolphinActive(DolphinProduct& SpecificProduct)
-{
-#ifndef _WIN64
-	SpecificProduct =ID_NOPRODUCT;
-
-	//API loaded, so now have a switch to determine what exact product from dolphin is active.
-switch(DolAccess_GetSystem())
-{
-case 0:
-	{
-		SpecificProduct =ID_NOPRODUCT;
-return false; //no product.
-	}
-	break;
-
-case 1:
-	{
-		SpecificProduct =ID_HAL;
-return true; 
-	}
-	break;
-
-case 2:
-	{
-		SpecificProduct =ID_LUNAR;
-return true; 
-	}
-	break;
-
-case 4:
-	{
-		SpecificProduct =ID_SUPERNOVA;
-return true; 
-	}
-	break;
-
-case 8:
-	{
-		SpecificProduct =ID_LUNARPLUS;
-return true; 
-	}
-	break;
-
-default:
-	{
-		SpecificProduct =ID_NOPRODUCT;
-return false; //no product.
-	}
-	break;
-}  // end switch
-#else 
-	return false;
-#endif
-}
-
-	
-bool RBSpeech::LoadDolphinApi()
-{
-#ifndef _WIN64
-	return true;
-#else
-	return false;
-#endif
-}
-
-	
-void RBSpeech::UnloadDolphinApi(void)
-{
-	return;
-}
-	
-	HRESULT RBSpeech::DolphinSpeak(wstring strText, BOOL blnSilence, DolphinReturnCode& ReturnCode)
-{
-#ifndef _WIN64
-	HRESULT hReturnValue =S_OK;
-ExitOnTrue(strText.empty(), hReturnValue, S_FALSE, "No text was specified to speak through dolphin.");
-const wchar_t *StrToSpeak =strText.c_str();
-	DWORD len = (wcslen(StrToSpeak)+1)*sizeof(WCHAR);
-// DWORD ReturnValue =DolAccess_Command((VOID *) StrToSpeak, len, DOLAPI_COMMAND_SPEAK);
-	DWORD ReturnValue = 1;
-		// ReturnValue = DolAccess_Command((VOID *)StrToSpeak, len, DOLAPI_COMMAND_SPEAK);
-switch(ReturnValue)
-{
-case 0:
-	ReturnCode =ID_SUCCESS;
-break;
-case 1:
-	ReturnCode =ID_No_Server;
-	hReturnValue =S_FALSE;
-	break;
-case 2:
-	ReturnCode =		ID_INVALID_ID;
-	hReturnValue =S_FALSE;
-	break;
-case 3:
-	ReturnCode =ID_INVALID_LENGTH;
-	hReturnValue =S_FALSE;
-	break;
-case 4:
-	ReturnCode =ID_INVALID_ACTION;
-	hReturnValue =S_FALSE;
-	break;
-case 5:
-	ReturnCode =ID_ALREADY_IN_USE;
-	hReturnValue =S_FALSE;
-	break;
-case 6: 
-	ReturnCode =ID_SUPERNOVA_CONTROL_PANEL_IN_USE;
-	hReturnValue =S_FALSE;
-	break;
-case 7:
-	ReturnValue =ID_SUPERNOVA_NOT_RESPONDING;
-	hReturnValue =S_FALSE;
-	break;
-case 8:
-	ReturnCode =ID_SET_VAL_FAILED_PARAMETER_READONLY;
-	hReturnValue =S_FALSE;
-	break;
-default:
-	hReturnValue =S_FALSE;
-	break;
-};
-LExit:
-return hReturnValue;
-#else
-	return E_NOTIMPL;
-#endif
-	}
-	
-	HRESULT RBSpeech::DolphinSilence(DolphinReturnCode& ReturnCode)
-	{
-#ifndef _WIN64
-		HRESULT hReturnValue = S_OK;
-		ExitOnNull(ReturnCode, hReturnValue, S_FALSE, "No exact return code was supplied.");
-		DWORD ReturnValue = DolAccess_Action(141);
-		switch (ReturnValue)
-		{
-		case 0:
-			ReturnCode = ID_SUCCESS;
-			break;
-		case 1:
-			ReturnCode = ID_No_Server;
-			hReturnValue = S_FALSE;
-			break;
-		case 2:
-			ReturnCode = ID_INVALID_ID;
-			hReturnValue = S_FALSE;
-			break;
-		case 3:
-			ReturnCode = ID_INVALID_LENGTH;
-			hReturnValue = S_FALSE;
-			break;
-		case 4:
-			ReturnCode = ID_INVALID_ACTION;
-			hReturnValue = S_FALSE;
-			break;
-		case 5:
-			ReturnCode = ID_ALREADY_IN_USE;
-			hReturnValue = S_FALSE;
-			break;
-		case 6:
-			ReturnCode = ID_SUPERNOVA_CONTROL_PANEL_IN_USE;
-			hReturnValue = S_FALSE;
-			break;
-		case 7:
-			ReturnValue = ID_SUPERNOVA_NOT_RESPONDING;
-			hReturnValue = S_FALSE;
-			break;
-		case 8:
-			ReturnCode = ID_SET_VAL_FAILED_PARAMETER_READONLY;
-			hReturnValue = S_FALSE;
-			break;
-		default:
-			hReturnValue = S_FALSE;
-			break;
-		};
-	LExit:
-		return hReturnValue;
-#else
-		return E_NOTIMPL;
-#endif
-	}
-
-	HRESULT RBSpeech::DolphinBraille(wstring strText)
-{
-	return E_NOTIMPL;
-	}
-	
-	HRESULT RBSpeech::GetAvailableDolphinActions(AvailableActionsType& ActionInformation)
-	{
-#ifndef _WIN64
-		//declare needed variables.
-		AvailableActionFieldsType AvailableDolphinActionFields;
-ActionCollectionType DolphinActionCollection; //store all action information for Dolphin.
-//add the description, ID and type int/strings.
-AvailableDolphinActionFields.clear();
-// AvailableDolphinActionFields =boost::assign::map_list_of(L"ID", 0)(L"Description", 1)(L"Action Type", 2);
-AvailableDolphinActionFields.insert(std::make_pair( L"ID", 0));
-AvailableDolphinActionFields.insert(std::make_pair(L"Description", 1));
-AvailableDolphinActionFields.insert(std::make_pair( L"Action Type", 2));
-DolphinActionCollection.clear();
-//now add the actions.
-ActionInfoType CurrentAction;
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(200)));
-CurrentAction.insert(std::make_pair( 1, boost::any( wstrScreenRefresh)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(201)));
-CurrentAction.insert(std::make_pair(1, boost::any( wstrPassNextKey)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(202)));
-CurrentAction.insert(std::make_pair(1, boost::any( wstrToggleHotKeys)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(2)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrNavigationMode)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(3)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDocumentReadMode)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(4)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSwitchToPreviousLanguage)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(5)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSwitchToNextLanguage)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(35)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVolumeUp)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(36)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVolumeDown)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(37)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleSpeech)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(38)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleRowColumnMode)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(105)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadFocus)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(106)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellFocus)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(107)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseFocus)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(108)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticFocus)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(109)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadTextToCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(110)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellTextToCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(111)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseTextToCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(112)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticTextToCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(113)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadTextFromCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(114)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellTextFromCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(115)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseTextFromCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(116)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticTextFromCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(117)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadSpreadsheetRowAndColumn)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(118)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellSpreadsheetRowAndColumn)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(119)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseSpreadsheetRowAndColumn)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(120)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticSpreadsheetRowAndColumn)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(121)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadCharacter)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(122)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDescribeCharacterAttributes)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(123)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDescribeCharacterAttributes)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(124)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticCharacter)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(125)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadWord)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(126)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellWord)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(127)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseWord)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(128)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticWord)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(129)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadLine)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(130)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellLine)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(131)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseLine)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(132)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticLine)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(134)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadWindow)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(135)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseWindow)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(136)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrWhereAmI)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(137)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadShortcut)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(139)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadControl)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(140)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseControl)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(14)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstr1Mute)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(185)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrReadStatusBar)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(186)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpellStatusBar)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(187)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrVerboseStatusBar)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(188)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrPhoneticStatusBar)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(198)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpeedUp)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(199)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrSpeedDown)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(76)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleBack)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(77)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleForward)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(78)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleLeft)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(79)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleRight)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(80)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleWidthLeft)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(81)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleWidthRight)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(82)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleHalfWidthLeft)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(83)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleHalfWidthRight)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(84)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleGoToFocus)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(85)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleHome)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(86)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleEnd)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(175)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleBraille)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(176)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayCharacters)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(177)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrCycleAttributes)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(178)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayFontSize)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(179)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayFontStyle)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(180)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayFontColours)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(181)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayFontForegroundColour)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(182)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayFontName)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(183)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDescribeCharacter)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(184)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleCursor)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(189)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleTracking)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(190)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleLineDown)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(191)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleLineUp)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(192)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrBrailleBottom)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(193)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrTBrailleTP)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(197)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleLayoutMode)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(217)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleLiteraryBraille)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(218)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrTogglePhysicalMode)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(142)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrIncreaseMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(143)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDecreaseMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(146)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrIncrementXMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(147)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDecrementXMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(148)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrIncrementYMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(149)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDecrementYMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(150)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleMag)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(151)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleColourChanger)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(152)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleOverviewMode)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(153)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrCyclePrimaryAreaType)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(155)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrCycleOrientation)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(156)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrImageSmoothing)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(157)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrToggleMagTracking)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(158)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrDisplayHookedAreas)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-CurrentAction.clear();
-CurrentAction.insert(std::make_pair(0, boost::any(204)));
-CurrentAction.insert(std::make_pair(1, boost::any(wstrLineViewWholeWindows)));
-CurrentAction.insert(std::make_pair(2, boost::any(ID_ACTION)));
-DolphinActionCollection.push_back(CurrentAction);
-ActionInformation =std::make_pair(AvailableDolphinActionFields, DolphinActionCollection); //return what is required.
-		return S_OK;
-#else
-return E_NOTIMPL;
-#endif
-}
-	
-HRESULT RBSpeech::ExecuteDolphinAction(boost::any& name, ScreenReaderActionType& type, DWORD& ReturnCode)
-	{
-#ifndef _WIN64
-		HRESULT hReturnValue =S_OK;
-		DWORD ReturnValue =-1;
-		DWORD DolphinCommand =-1; //store the dolphin command.
-		// wchar_t *ScriptStr;
-	// DWORD ScriptStrLen;
-ExitOnNull(ReturnCode, hReturnValue, S_FALSE, "No exact return code was supplied.");
-//determine what action type we have.
-switch(type)
-{
-case ID_ACTION:
-	ExitOnFalse(IsInt( name), hReturnValue, S_FALSE, "the command ID supplied is not an int."); //see if the name parameter contains an int, if it doesn't exit.
-	DolphinCommand =(DWORD) AsInt( name); //convert to a DWORD.
-	ReturnValue =DolAccess_Action(DolphinCommand);
-switch(ReturnValue)
-{
-case 0:
-	ReturnCode =ID_SUCCESS;
-break;
-case 1:
-	ReturnCode =ID_No_Server;
-	hReturnValue =S_FALSE;
-	break;
-case 2:
-	ReturnCode =		ID_INVALID_ID;
-	hReturnValue =S_FALSE;
-	break;
-case 3:
-	ReturnCode =ID_INVALID_LENGTH;
-	hReturnValue =S_FALSE;
-	break;
-case 4:
-	ReturnCode =ID_INVALID_ACTION;
-	hReturnValue =S_FALSE;
-	break;
-case 5:
-	ReturnCode =ID_ALREADY_IN_USE;
-	hReturnValue =S_FALSE;
-	break;
-case 6: 
-	ReturnCode =ID_SUPERNOVA_CONTROL_PANEL_IN_USE;
-	hReturnValue =S_FALSE;
-	break;
-case 7:
-	ReturnValue =ID_SUPERNOVA_NOT_RESPONDING;
-	hReturnValue =S_FALSE;
-	break;
-case 8:
-	ReturnCode =ID_SET_VAL_FAILED_PARAMETER_READONLY;
-	hReturnValue =S_FALSE;
-	break;
-default:
-	hReturnValue =S_FALSE;
-	break;
-};
-default:
-hReturnValue =S_FALSE;
-	break;
-};
-LExit:
-return hReturnValue;
-#else
-		return E_NOTIMPL;
-#endif
-}
-	
 //System Access.
-/// <summary> Determine whether Dolphin is currently active in memory. </summary>
+/// <summary> Determine whether System Access is currently active in memory. </summary>
 	/// <returns> returns true if System Access is active, false otherwise. </returns>
 bool  RBSpeech::IsSystemAccessActive()
 {
@@ -1308,27 +616,20 @@ bool RBSpeech::LoadSystemAccessApi()
 {
 	bool result = false;
 	HRESULT hr = S_OK;
-	BOOL bIsProcess64Bit = false;
 
 	if (!SystemAccessDllApi.is_loaded())
 {
-		std::experimental::filesystem::path SystemAccessDllFileName;
+		fs::path SystemAccessDllFileName;
 hr =GetExecutablePath(SystemAccessDllFileName); //assign the executable directory.
-		SystemAccessDllFileName.remove_filename();
-		
-		hr = ProcWow64(::GetCurrentProcess(), &bIsProcess64Bit);
-		if (hr == S_FALSE)
+		if (hr != S_OK)
 		{
 			return false;
 		}
+		SystemAccessDllFileName.remove_filename();
 
-		if (bIsProcess64Bit)
-		{ //We are running on a 64-bit operating system--or at least as a 64-bit process.
-			SystemAccessDllFileName /= L"SAAPI64.dll";
-		}
-		else { //We are running on a 32-bit o/s.
-			SystemAccessDllFileName /= L"SAAPI32.dll";
-		}
+		// Pneuma Solutions' System Access client library (MIT licence, github.com/PneumaSolutions/sa-api),
+		// sa_api.dll for x64, under the name its documentation allows for the 64-bit version
+		SystemAccessDllFileName /= L"SAAPI64.dll";
 		
 		if (exists(SystemAccessDllFileName))
 		{ 
@@ -1354,7 +655,7 @@ hr =GetExecutablePath(SystemAccessDllFileName); //assign the executable director
 	return;
 }
 	
-HRESULT RBSpeech::SystemAccessSpeak(wstring strText, BOOL blnSilence)
+HRESULT RBSpeech::SystemAccessSpeak(std::wstring strText, BOOL blnSilence)
 {
 HRESULT hReturnValue =S_OK;
 	//check to see that the message to be spoken actually contains some text.	
@@ -1379,7 +680,7 @@ LExit:
 	return hReturnValue;
 }
 	
-	HRESULT RBSpeech::SystemAccessBraille(wstring strText)
+	HRESULT RBSpeech::SystemAccessBraille(std::wstring strText)
 {
 HRESULT hReturnValue =S_OK;
 	//check to see that the message to be spoken actually contains some text.	
@@ -1394,55 +695,78 @@ LExit:
 	//public functions.
 
 	
-	HRESULT RBSpeech::GetActiveProduct(ActiveProduct& Product, DolphinProduct& SpecificDolphinProduct)
+	HRESULT RBSpeech::GetActiveProduct(ActiveProduct& Product)
+{
+	// Checking means scanning every running process and loading each screen reader's API,
+	// which is far too slow to repeat for every display update, so reuse a recent answer.
+	ULONGLONG nNow = GetTickCount64();
+
+	if ((blnHaveActiveProduct == false)
+		|| ((nNow - nActiveProductTime) >= nActiveProductCacheMs))
+	{
+		hrActiveProduct = DetectActiveProduct( CachedProduct);
+		nActiveProductTime = nNow;
+		blnHaveActiveProduct = true;
+
+		// Drop the JAWS object once JAWS has gone, so a later JAWS gets a fresh one
+		if (CachedProduct != ID_JAWS)
+		{
+			JawsAPI.Release();
+		}
+	}
+
+	Product = CachedProduct;
+	return hrActiveProduct;
+}
+
+
+void RBSpeech::RefreshActiveProduct()
+{
+	blnHaveActiveProduct = false;
+}
+
+
+	bool RBSpeech::IsNarratorActive()
+{
+	return FindProcessByName( L"Narrator.exe");
+}
+
+
+	HRESULT RBSpeech::DetectActiveProduct(ActiveProduct& Product)
 {
 HRESULT hReturnValue =S_OK;
-DolphinProduct ExactDolphinProduct =ID_NOPRODUCT; //we always obtain even if we can't output.
-// tim test
-// ExitOnNull(Product, hReturnValue, S_FALSE, "The variable passed in to recieve the product cannot be null.");
-
-//check to see what is active.
+//check to see what is active, in order of preference: JAWS, NVDA, System Access, then Narrator.
 if (IsJAWSActive())
 { //JAWS IS ACTIVE.
 	Product = ID_JAWS;
 } //End JAWS active block.
-else if (IsDolphinActive(ExactDolphinProduct))
-	{ //Dolphin is active.
-		Product =ID_DOLPHIN;
-		if (SpecificDolphinProduct ==NULL)
-		{ //exit telling the user dolphin is active, but that we carn't tell them what screen reader is active.
-			ExitFunctionWithMessageAndStatusCode(hReturnValue, S_OK, "Dolphin is active but due to the fact that the variable to contain the specific dolphin product was NULL the exact product couldn't be provided.");
-		} //end unable to tell what screen reader.
-		else 
-		{ //output dolphin product.
-			SpecificDolphinProduct =ExactDolphinProduct;
-		} //end dolphin product output.
-	} //Dolphin is active.
 else if (IsNVDAActive())
 	{ //NVDA is active.
 		Product =ID_NVDA;
 	} //End NVDA active block.
-			
+
 else if (IsSystemAccessActive())
 	{ //System Access is active.
 	Product =ID_SYSTEMACCESS;
 	} //System Access is active.
-	
+else if (IsNarratorActive())
+	{ //Narrator is active.
+	Product =ID_NARRATOR;
+	} //Narrator is active.
+
 	else
 	{ //no product is active.
 		Product =ID_NONE;
 		hReturnValue =S_FALSE;
 	} //No product is active.
-LExit:
 return hReturnValue;
 }
 
 bool RBSpeech::LoadAPI()
 {
 	ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
 
-	if (GetActiveProduct(CurrentProduct, SpecificDolphinProduct))
+	if (GetActiveProduct( CurrentProduct))
 	{
 	switch(CurrentProduct)
 	{
@@ -1463,12 +787,6 @@ bool RBSpeech::LoadAPI()
 				}
 				break;
 		
-	case ID_DOLPHIN:
-					{
-						return LoadDolphinApi();
-					}
-					break;
-		
 	default:
 			{
 return false;
@@ -1485,8 +803,7 @@ return false;
 void RBSpeech::UnloadAPI()
 {
 	ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-	GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	GetActiveProduct( CurrentProduct);
 	switch(CurrentProduct)
 	{
 	case ID_JAWS:
@@ -1498,9 +815,6 @@ void RBSpeech::UnloadAPI()
 		case ID_SYSTEMACCESS:
 			UnloadSystemAccessApi();
 				break;
-		case ID_DOLPHIN:
-				UnloadDolphinApi();
-			break;
 		default:
 		break;
 	}
@@ -1524,18 +838,30 @@ void RBSpeech::Mute( bool blnNewMute)
 blnMuted = blnNewMute;
 }
 
-HRESULT RBSpeech::Speak(wstring strText, DolphinReturnCode& ReturnCode)
+HRESULT RBSpeech::Speak(std::wstring strText)
 {
-	return Speak(strText, false, ReturnCode);
+	return Speak(strText, false);
 }
 	
-HRESULT RBSpeech::Speak(wstring strText, BOOL blnSilence, DolphinReturnCode& ReturnCode)
+HRESULT RBSpeech::Speak(std::wstring strText, BOOL blnSilence)
 {
+	// The Mac version always honoured mute; the Windows one ignored it
+	if (IsMuted() == S_OK)
+	{
+		return S_OK;
+	}
+
+	if (strText.empty())
+	{
+		return S_FALSE;
+	}
+
 	HRESULT hReturnValue =S_FALSE;
 	ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
-	ExitOnFailure(hReturnValue, "No product is active.");
+	GetActiveProduct( CurrentProduct);
+
+	// A screen reader's own API works while SurfaceReader is in the background,
+	// which UI Automation notifications may not, so use it whenever there is one.
 	switch(CurrentProduct)
 	{
 	case ID_JAWS:
@@ -1547,23 +873,44 @@ HRESULT RBSpeech::Speak(wstring strText, BOOL blnSilence, DolphinReturnCode& Ret
 		case ID_SYSTEMACCESS:
 				hReturnValue =SystemAccessSpeak(strText, blnSilence);
 				break;
-		case ID_DOLPHIN:
-					hReturnValue =DolphinSpeak(strText, blnSilence, ReturnCode);
+		case ID_NARRATOR:
+			// Narrator has no API of its own; it reads UI Automation notifications
+			hReturnValue = pAnnouncer->Announce( strText, (blnSilence != FALSE));
 			break;
 		default:
+		// No screen reader recognised; one we don't know may still be listening to UI Automation
 		hReturnValue =E_NOTIMPL;
 			break;
 	}
-	LExit:
+
+	if (hReturnValue != S_OK)
+	{
+		if (CurrentProduct != ID_NONE)
+		{
+			// The screen reader may have closed or changed: check again on the next call
+			RefreshActiveProduct();
+		}
+
+		// Let Windows pass the text to whichever screen reader is listening
+		// (already tried for Narrator, so not again)
+		if (CurrentProduct != ID_NARRATOR)
+		{
+			HRESULT hrAnnounce = pAnnouncer->Announce( strText, (blnSilence != FALSE));
+			if (hrAnnounce == S_OK)
+			{
+				hReturnValue = S_OK;
+			}
+		}
+	}
+
 	return hReturnValue;
 }
 
-HRESULT RBSpeech::Silence(DolphinReturnCode& ReturnCode)
+HRESULT RBSpeech::Silence()
 {
 	HRESULT hReturnValue =S_FALSE;
 	ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	hReturnValue =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hReturnValue, "No product is active.");
 	switch(CurrentProduct)
 	{
@@ -1576,9 +923,6 @@ HRESULT RBSpeech::Silence(DolphinReturnCode& ReturnCode)
 		case ID_SYSTEMACCESS:
 				hReturnValue =SystemAccessSilence();
 				break;
-		case ID_DOLPHIN:
-					hReturnValue =DolphinSilence(ReturnCode);
-			break;
 		default:
 		hReturnValue =E_NOTIMPL;
 			break;
@@ -1591,15 +935,14 @@ HRESULT RBSpeech::IsHotSpotInSet(std::wstring SetName, std::wstring SpotName)
 {
 	HRESULT hReturnValue =S_OK;
 	ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
 	boost::property_tree::ptree IniTree; //used to store hsc information.
 		boost::property_tree::ptree::assoc_iterator it;	 
 		std::string SetNameStr;
 	std::string SpotNameStr;
 	ExitOnTrue(SetName.empty(), hReturnValue, S_FALSE, "No hot spot set has been provided.");
 	ExitOnTrue(SpotName.empty(), hReturnValue, S_FALSE, "No hot spot name has been provided.");
-	ExitOnFalse(std::experimental::filesystem::exists(SetName), hReturnValue, S_FALSE, "The hot spot set does not exist.");
-		hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	ExitOnFalse(fs::exists(SetName), hReturnValue, S_FALSE, "The hot spot set does not exist.");
+		hReturnValue =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hReturnValue, "No product is active.");
 	switch(CurrentProduct)
 	{
@@ -1625,10 +968,9 @@ HRESULT RBSpeech::IsHotSpotInCurrentSet(std::wstring SpotName)
 	{
 		HRESULT hReturnValue =S_OK;
 		ActiveProduct CurrentProduct;
-		DolphinProduct SpecificDolphinProduct;
 		std::wstring CurrentSet;
 		ExitOnTrue(SpotName.empty(), hReturnValue, S_FALSE, "No hot spot name has been provided.");
-		hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);	
+		hReturnValue =GetActiveProduct( CurrentProduct);	
 		ExitOnFailure(hReturnValue, "No product is active.");
 	switch(CurrentProduct)
 		{
@@ -1650,13 +992,12 @@ LExit:
 	{
 		HRESULT hReturnValue =S_OK;
 		ActiveProduct CurrentProduct;
-		DolphinProduct SpecificDolphinProduct;
 		boost::property_tree::ptree IniTree; //used to store hsc information.
 		boost::property_tree::ptree::assoc_iterator it;	 
 		std::string SetNameStr;
 	ExitOnTrue(SetName.empty(), hReturnValue, S_FALSE, "No hot spot set has been provided.");
-	ExitOnFalse(std::experimental::filesystem::exists(SetName), hReturnValue, S_FALSE, "The hot spot set does not exist.");
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	ExitOnFalse(fs::exists(SetName), hReturnValue, S_FALSE, "The hot spot set does not exist.");
+	hReturnValue =GetActiveProduct( CurrentProduct);
 ExitOnFailure(hReturnValue, "No product is active.");
 	switch(CurrentProduct)
 	{
@@ -1675,7 +1016,7 @@ ExitOnFailure(hReturnValue, "No product is active.");
 			Spots.clear();
 		Spots.reserve(IniTree.size()); //reserve memory equal to the number of spots in the current set.
 		//now iterate the spots.
-			BOOST_FOREACH( boost::property_tree::ptree::value_type &v, IniTree)
+			for (boost::property_tree::ptree::value_type &v : IniTree)
 			{
 				if (!v.first.empty())
 				{ //the key has some text in.
@@ -1706,9 +1047,8 @@ LExit:
 {
 	HRESULT hReturnValue =S_OK;
 ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
 	std::wstring CurrentSet;
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	hReturnValue =GetActiveProduct( CurrentProduct);
 ExitOnFailure(hReturnValue, "No product is active.");	
 	switch(CurrentProduct)
 	{
@@ -1734,10 +1074,9 @@ CComVariant vFunctionResult;
 std::wstring ConvertedSpotString;
 			boost::property_tree::ptree IniTree; //used to store hsc information.
 			std::wstring JAWSFunctionCallString =L"GetCurrentJAWSEnvironment(\"%s\")"; //used to hold the call to JAWS.
-				std::experimental::filesystem::path IniFile; //file to store the hsc information.
+				fs::path IniFile; //file to store the hsc information.
 			ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-	hr =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	hr =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hr, "No product is active.");
 				switch(CurrentProduct)
 			{
@@ -1747,7 +1086,7 @@ std::wstring ConvertedSpotString;
 IniFile /=L"CurrentJawsEnvironment.ini";
 if (exists(IniFile))
 { //the file exists remove it.
-	ExitOnFalse(std::experimental::filesystem::remove(IniFile), hr, S_FALSE, "Unable to delete the old file.");
+	ExitOnFalse(fs::remove(IniFile), hr, S_FALSE, "Unable to delete the old file.");
 } //end file removal.
 boost::replace_first(JAWSFunctionCallString, L"%s", AppDataPath().native());
 //now actually call the function.
@@ -1783,12 +1122,11 @@ return hr;
 	{
 		HRESULT hr =S_OK;
 		ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
 		std::wstring JAWSFunctionCallString =L"HSCLookupKey( \"%s\")"; //used to hold the call to JAWS.
 		CComVariant vFunctionResult;
 		ExitOnTrue(Set.empty(), hr, S_FALSE, "No hot spot set has been provided.");
 		ExitOnTrue(SpotName.empty(), hr, S_FALSE, "No hot spot name has been provided.");
-			hr =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+			hr =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hr, "No product is active.");
 		switch(CurrentProduct)
 			{
@@ -1818,9 +1156,7 @@ HRESULT RBSpeech::ExecuteAction(std::wstring Action, ScreenReaderActionType Type
 HRESULT hReturnValue =S_OK;
 ExitOnTrue(Action.empty(), hReturnValue, S_FALSE, "no action was supplied.");
 			ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-DWORD ReturnCode =-1;
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	hReturnValue =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hReturnValue, "No product is active.");
 				
 	switch(CurrentProduct)
@@ -1828,9 +1164,6 @@ DWORD ReturnCode =-1;
 			case ID_JAWS:
 hReturnValue =ExecuteJAWSAction(Action, Type);
 				break;
-case ID_DOLPHIN:
-hReturnValue =ExecuteDolphinAction(boost::any(Action), Type, ReturnCode);
-break;
 default:
 hReturnValue =E_NOTIMPL;
 break;
@@ -1844,17 +1177,13 @@ HRESULT RBSpeech::GetAvailableActions(AvailableActionsType& ActionInformation)
 HRESULT hReturnValue =S_OK;
 AvailableActionsType AvailableActions;
 			ActiveProduct CurrentProduct;
-	DolphinProduct SpecificDolphinProduct;
-	hReturnValue =GetActiveProduct(CurrentProduct, SpecificDolphinProduct);
+	hReturnValue =GetActiveProduct( CurrentProduct);
 	ExitOnFailure(hReturnValue, "No product is active.");
 				switch(CurrentProduct)
 			{
 			case ID_JAWS:
 hReturnValue =GetAvailableJAWSActions(AvailableActions);
 				break;
-case ID_DOLPHIN:
-hReturnValue =GetAvailableDolphinActions(AvailableActions);
-break;
 default:
 hReturnValue =E_NOTIMPL;
 break;
@@ -1864,24 +1193,24 @@ ActionInformation =AvailableActions;
 return hReturnValue;
 }
 
-std::vector<JawsFunction> RBSpeech::ProcessJSDFile(std::experimental::filesystem::path&File)
+std::vector<JawsFunction> RBSpeech::ProcessJSDFile(fs::path&File)
 {
 	std::vector<JawsFunction> AvailableFunctions;
 	bool ParameterIsOptional =false;
-	if (std::experimental::filesystem::exists(File))
+	if (fs::exists(File))
 	{ //existence check.
-		std::wifstream fs(File);
+		std::wifstream JsdStream(File);
 		//Read the file in to a vector.
 		std::vector<std::wstring> lines;
 		std::wstring str;
-		while (std::getline(fs, str))
+		while (std::getline(JsdStream, str))
 		{
 			lines.push_back(str);
 		}
-			fs.close();
+			JsdStream.close();
 		
 			JawsFunction newfunction;
-	BOOST_FOREACH(std::wstring line, lines)
+	for (std::wstring line : lines)
 {
 	std::vector<std::wstring> tokens;
 	
@@ -2044,58 +1373,58 @@ return;
 
 // Variant-handling
 
-		std::vector <JAWSParameter> AsJawsParameterVector( const boost::any  operand)
+		std::vector <JAWSParameter> AsJawsParameterVector( const std::any  operand)
 {
 std::vector <JAWSParameter> myParameters;
 
 try
 	{
-		myParameters = any_cast<std::vector <JAWSParameter> >( operand);
+		myParameters = std::any_cast<std::vector <JAWSParameter> >( operand);
 return myParameters;
 }
-catch( const boost::bad_any_cast &)
+catch( const std::bad_any_cast &)
 {
 return myParameters;
 }
 }
 
-		int AsInt( const boost::any  operand)
+		int AsInt( const std::any  operand)
 {
     try
 	{
-		int nOut = any_cast<int>( operand);
+		int nOut = std::any_cast<int>( operand);
 		return nOut;
 }
-catch( const boost::bad_any_cast &)
+catch( const std::bad_any_cast &)
 {
 return -1;
 }
 }
 
-std::wstring AsWString( const boost::any operand)
+std::wstring AsWString( const std::any operand)
 	{
 try
 	{
-		std::wstring wstrOut = any_cast<std::wstring>( operand);
+		std::wstring wstrOut = std::any_cast<std::wstring>( operand);
 		return wstrOut;
 }
-catch( const boost::bad_any_cast &)
+catch( const std::bad_any_cast &)
 {
 return wstrEmpty;
 }
 }
 
-bool IsWString(const boost::any & operand)
+bool IsWString(const std::any & operand)
 {
     return operand.type() == typeid( std::wstring);
 }
 
-bool IsInt(const boost::any & operand)
+bool IsInt(const std::any & operand)
 {
     return operand.type() == typeid(int);
 }
 
-bool IsJawsParameterVector(const boost::any & operand)
+bool IsJawsParameterVector(const std::any & operand)
 {
     return operand.type() == typeid( std::vector <JAWSParameter>);
 }
@@ -2120,7 +1449,7 @@ HRESULT RBSpeech::IsNVDAActive()
 }
 
 //file path functions.
-HRESULT RBSpeech::GetExecutablePath(std::experimental::filesystem::path& path)
+HRESULT RBSpeech::GetExecutablePath(fs::path& path)
 {
 	// This used to declare an array of string pointers and pass an uninitialised one to
 	// GetModuleFileName, so the path was written to random memory, then freed with ReleaseStr.
@@ -2134,7 +1463,7 @@ HRESULT RBSpeech::GetExecutablePath(std::experimental::filesystem::path& path)
 	path = szFileName;
 	return S_OK;
 }
-HRESULT RBSpeech::GetCommonAppDataPath(std::experimental::filesystem::path &path)
+HRESULT RBSpeech::GetCommonAppDataPath(fs::path &path)
 {
 	wchar_t szPath[ MAX_PATH] = L"";
 	HRESULT hr = SHGetFolderPathW(NULL, CSIDL_COMMON_APPDATA, NULL, SHGFP_TYPE_CURRENT, szPath);
@@ -2145,7 +1474,7 @@ HRESULT RBSpeech::GetCommonAppDataPath(std::experimental::filesystem::path &path
 	return hr;
 }
 
-HRESULT RBSpeech::GetCurrentUsersAppDataPath(std::experimental::filesystem::path &path)
+HRESULT RBSpeech::GetCurrentUsersAppDataPath(fs::path &path)
 {
 	wchar_t szPath[ MAX_PATH] = L"";
 	HRESULT hr = SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, SHGFP_TYPE_CURRENT, szPath);
@@ -2156,20 +1485,30 @@ HRESULT RBSpeech::GetCurrentUsersAppDataPath(std::experimental::filesystem::path
 	return hr;
 }
 //string conversion.
+// UTF-8 to UTF-16 (std::wstring_convert, used before, is deprecated in C++17)
 std::wstring RBSpeech::NarrowStringToWideString(const std::string& stringToConvert)
 {
-	using convert_typeX = std::codecvt_utf8<wchar_t>;
-	std::wstring_convert<convert_typeX, wchar_t> converterX;
-
-	return converterX.from_bytes(stringToConvert);
+	if (stringToConvert.empty())
+	{
+		return std::wstring();
+	}
+	int nLength = MultiByteToWideChar(CP_UTF8, 0, stringToConvert.data(), (int) stringToConvert.size(), NULL, 0);
+	std::wstring wstrOut( nLength, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, stringToConvert.data(), (int) stringToConvert.size(), &wstrOut[0], nLength);
+	return wstrOut;
 }
 
+// UTF-16 to UTF-8
 std::string RBSpeech::WideStringToNarrowString(std::wstring& stringToConvert)
 {
-	using convert_typeX = std::codecvt_utf8<wchar_t>;
-	std::wstring_convert<convert_typeX, wchar_t> converterX;
-
-	return converterX.to_bytes(stringToConvert);
+	if (stringToConvert.empty())
+	{
+		return std::string();
+	}
+	int nLength = WideCharToMultiByte(CP_UTF8, 0, stringToConvert.data(), (int) stringToConvert.size(), NULL, 0, NULL, NULL);
+	std::string strOut( nLength, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, stringToConvert.data(), (int) stringToConvert.size(), &strOut[0], nLength, NULL, NULL);
+	return strOut;
 }
 //Function to get the windows user name.
 HRESULT RBSpeech::GetCurrentUserName(std::wstring& userName)

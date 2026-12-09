@@ -2,8 +2,8 @@
 //RBSpeech implementation for Mac
 
 #include "RBSpeech.h"
-#include <AppKit/NSSpeechSynthesizer.h>
-#include <foundation/foundation.h>
+#include <AppKit/AppKit.h>   // NSSpeechSynthesizer, NSWorkspace, NSAccessibility
+#include <Foundation/Foundation.h>
 
 
 /* the indirection avoids declaring the variable of type
@@ -210,10 +210,9 @@ bool RBSpeech::SaveSpeechParameters()
 }
 
 
-HRESULT RBSpeech::GetActiveProduct(ActiveProduct& Product, DolphinProduct& SpecificDolphinProduct)
+HRESULT RBSpeech::GetActiveProduct(ActiveProduct& Product)
 {
 	Product = ID_MAC;
-	SpecificDolphinProduct = ID_NOPRODUCT;
 	return S_OK;
 }
 
@@ -237,44 +236,74 @@ HRESULT RBSpeech::GetActiveProduct(ActiveProduct& Product, DolphinProduct& Speci
 	 }
 	 
 	 
-HRESULT RBSpeech::Speak( wstring wstrText, DolphinReturnCode& ReturnCode)
+// True when VoiceOver is running (macOS 10.13 and later can tell us)
+static bool IsVoiceOverRunning()
 {
- if (IsMuted() == S_OK)
+	if (@available(macOS 10.13, *))
 	{
- 		return S_OK;
+		return [[NSWorkspace sharedWorkspace] isVoiceOverEnabled];
 	}
-	else
-	{
-		[impl->synth startSpeakingString: wxCFStringRef( wstrText).AsNSString()];
-	}
-	return S_OK;
+	return false;
 }
 
-HRESULT RBSpeech::Speak( std::wstring wstrText, bool blnSilence, DolphinReturnCode& ReturnCode)
+
+// Ask VoiceOver to speak the text. VoiceOver reads it in the user's own voice and
+// settings and shows it on a braille display, instead of a second synthesizer
+// talking over VoiceOver. High priority interrupts what VoiceOver is saying.
+static void PostVoiceOverAnnouncement( const std::wstring & wstrText, bool blnInterrupt)
+{
+	wxCFStringRef cfText( wstrText);  // keeps the NSString alive until the notification is posted
+	NSDictionary * info = @{
+		NSAccessibilityAnnouncementKey: cfText.AsNSString(),
+		NSAccessibilityPriorityKey: @(blnInterrupt ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium)
+	};
+	NSAccessibilityPostNotificationWithUserInfo( NSApp, NSAccessibilityAnnouncementRequestedNotification, info);
+}
+
+
+HRESULT RBSpeech::Speak( std::wstring wstrText)
+{
+	return Speak( wstrText, false);
+}
+
+HRESULT RBSpeech::Speak( std::wstring wstrText, bool blnSilence)
 {
 	if (IsMuted() == S_OK)
 	{
 		return S_OK;
 	}
-	else
+
+	if (wstrText.empty())
 	{
-		if (blnSilence == true)
-		{
- 			[impl->synth stopSpeaking];
-		}
-		
-		[impl->synth startSpeakingString: wxCFStringRef( wstrText).AsNSString()];
+		return S_FALSE;
 	}
+
+	if (IsVoiceOverRunning())
+	{
+		PostVoiceOverAnnouncement( wstrText, blnSilence);
+		return S_OK;
+	}
+
+	// No VoiceOver: speak with our own synthesizer
+	if (blnSilence == true)
+	{
+		[impl->synth stopSpeaking];
+	}
+
+	[impl->synth startSpeakingString: wxCFStringRef( wstrText).AsNSString()];
 	return S_OK;
 }
 
-HRESULT RBSpeech::Silence(DolphinReturnCode& ReturnCode)
+HRESULT RBSpeech::Silence()
 {
-	if (IsMuted())
+	// IsMuted returns S_OK (0) when muted, so this used to test the wrong way round
+	// and never stopped speech while unmuted
+	if (IsMuted() == S_OK)
 	{
 		return S_OK;
 	}
-	
+
+	// VoiceOver has no "stop announcement" request; a new high-priority announcement replaces it
 	[impl->synth stopSpeaking];
 	return S_OK;
 }
@@ -328,62 +357,62 @@ HRESULT RBSpeech::ExecuteAction(std::wstring Action, ScreenReaderActionType Type
 
 // Variant-handling
 
-std::vector <JAWSParameter> AsJawsParameterVector( const boost::any  operand)
+std::vector <JAWSParameter> AsJawsParameterVector( const std::any  operand)
 {
 	std::vector <JAWSParameter> myParameters;
 	
 	try
 	{
-		myParameters = any_cast<std::vector <JAWSParameter> >( operand);
+		myParameters = std::any_cast<std::vector <JAWSParameter> >( operand);
 		return myParameters;
 	}
-	catch( const boost::bad_any_cast &)
+	catch( const std::bad_any_cast &)
 	{
 		return myParameters;
 	}
 }
 
-int AsInt( const boost::any  operand)
+int AsInt( const std::any  operand)
 {
     try
 	{
-		int nOut = any_cast<int>( operand);
+		int nOut = std::any_cast<int>( operand);
 		return nOut;
 	}
-	catch( const boost::bad_any_cast &)
+	catch( const std::bad_any_cast &)
 	{
 		return -1;
 	}
 }
 
 
-std::wstring AsWString( const boost::any operand)
+std::wstring AsWString( const std::any operand)
 {
 	try
 	{
-		std::wstring wstrOut = any_cast<std::wstring>( operand);
+		std::wstring wstrOut = std::any_cast<std::wstring>( operand);
 		return wstrOut;
 	}
-	catch( const boost::bad_any_cast &)
+	catch( const std::bad_any_cast &)
 	{
 		return wstrEmpty;
 	}
 }
 
 
-bool IsWString(const boost::any & operand)
+bool IsWString(const std::any & operand)
 {
     return operand.type() == typeid( std::wstring);
 }
 
 
-bool IsInt(const boost::any & operand)
+bool IsInt(const std::any & operand)
 {
     return operand.type() == typeid(int);
 }
 
 
-bool IsJawsParameterVector(const boost::any & operand)
+bool IsJawsParameterVector(const std::any & operand)
 {
     return operand.type() == typeid( std::vector <JAWSParameter>);
 }

@@ -6,11 +6,9 @@
 #pragma once
 
 // 
-#include <filesystem>
-#ifdef _MSC_VER
-// v143 only provides std::experimental::filesystem through this header
-#include <experimental/filesystem>
-#endif
+#include "SRFilesystem.h"
+#include <set>
+#include <string>
 
 #include "RBSpeech.h"
 #include "SurfaceReaderHelp.h"
@@ -110,13 +108,21 @@ void UpdateMenuStates();
 	void UpdateStatusBar();
 		void ListSurfaces();
 bool OpenSurfacePorts( SurfacePointer pMySurface);
+// Windows MIDI Services (Windows only; these do nothing elsewhere)
+// Create the loopbacks named, if missing; with blnRemoveUnused, also remove SurfaceReader's loopbacks no surface uses
+void EnsureMidiServicesPorts( const std::set <std::string> & myDawPortNames, bool blnRemoveUnused);
+// Bring the loopbacks in line with the current surfaces (after one is added, removed or renamed)
+void UpdateMidiServicesPorts();
+// The first time Windows MIDI Services is found: point the surfaces' loopMIDI ports at loopbacks of the
+// same names. Returns the ports replaced, one per line, or an empty string if nothing was changed.
+std::wstring MigrateFromLoopMidi( std::vector <SurfaceParameters> & vSurfaces);
 		void CloseSurfacePorts(SurfacePointer pMySurface);
 std::string GetPortErrorReport(SurfacePointer pMySurface);
 		void OpenAllSurfaces();
 		void CloseAllSurfaces();
 
 bool IsSurfaceNameUnique( std::wstring wstrName);
-bool CopyDir( std::experimental::filesystem::path const & source, std::experimental::filesystem::path const & destination);
+bool CopyDir( fs::path const & source, fs::path const & destination);
 
 bool DeleteAppConfigFiles();
 void SaveAppConfigs();
@@ -133,15 +139,15 @@ bool LoadSurfaces();
 	bool LoadOptions();
 	bool SaveOptions();
 
-void ShowLog( std::experimental::filesystem::path myPath, bool blnIsEncrypted);
+void ShowLog( fs::path myPath, bool blnIsEncrypted);
 
 // event handlers 
 
-	void OnDisplayUpdate(wxCommandEvent& event);
-	void onSpeechUpdate(wxCommandEvent& event);
-void onHotSpotCall(wxCommandEvent& event);
-void onScreenReaderCall(wxCommandEvent& event);
-void onStatusUpdate(wxCommandEvent& event);
+	void OnDisplayUpdate(wxThreadEvent& event);
+	void onSpeechUpdate(wxThreadEvent& event);
+void onHotSpotCall(wxThreadEvent& event);
+void onScreenReaderCall(wxThreadEvent& event);
+void onStatusUpdate(wxThreadEvent& event);
     
     void OnNewProtocol(wxCommandEvent& event);    
 void OnNewAppConfig( wxCommandEvent& event);
@@ -193,7 +199,8 @@ wxMenuBar *myMenuBar;
 		SurfaceList * lbxSurfaces;
 
 		// Sizer to hold displays
-		wxBoxSizer * myDisplaySizer;
+		// The surfaces' displays: a label and a read-only text box per display, in two columns
+		wxFlexGridSizer * myDisplaySizer;
 
 		// UI options, etc.
 			SurfaceReaderOptions myOptions;
@@ -226,15 +233,15 @@ std::wstring wstrHelpFileName;
 	    SurfaceVectorType SurfacePointers;
 
 // Storage for application configurations
-		boost::shared_ptr<AppCollection> Apps;
+		std::shared_ptr<AppCollection> Apps;
 
 // Storage for all loaded protocols
-boost::shared_ptr <ProtocolCollection> Protocols;
+std::shared_ptr <ProtocolCollection> Protocols;
 
 		// Speech output
-		boost::shared_ptr<RBSpeech> Speech;
+		std::shared_ptr<RBSpeech> Speech;
 // Allow faster retrieval of Jaws parameters, etc.
-boost::shared_ptr<JawsCacheType> JawsCache;
+std::shared_ptr<JawsCacheType> JawsCache;
 
 // Cope with mid-stream changes of access technology
 ActiveProduct myActiveProduct, myOldActiveProduct;

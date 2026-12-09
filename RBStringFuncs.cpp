@@ -21,92 +21,79 @@ bool IsAllHexChars(std::string strIn)
 }
 
 
-std::experimental::filesystem::path AppDataPath()
+fs::path AppDataPath()
 {
 #ifdef __WINDOWS__
-	std::experimental::filesystem::path myPath = wxStandardPaths::Get().GetConfigDir().ToStdWstring();
-#else
-	std::experimental::filesystem::path myPath =wxStandardPaths::Get().GetExecutablePath().ToStdWstring();
-#endif
-		
-		if (myPath.has_filename())
+	// ProgramData\SurfaceReader: take the folder above it, then add the company and app folders
+	fs::path myPath = wxStandardPaths::Get().GetConfigDir().ToStdWstring();
+
+	if (myPath.has_filename())
 	{
 		myPath.remove_filename();
 	}
+#else
+	// ~/Library/Application Support: per user and writable. (This used to be the folder holding the executable,
+	// inside the app bundle, which can't be changed without breaking the app's signature, and which only
+	// administrators can write to in /Applications.)
+	fs::path myPath = wxGetHomeDir().ToStdWstring();
+	myPath /= L"Library";
+	myPath /= L"Application Support";
+#endif
 
-#ifdef __WINDOWS__
-	// Add the company name
-myPath /=wstrRBCompanyName;
-	
-	// check for directory existence
-if (!std::experimental::filesystem::exists(myPath))
+	myPath /= wstrRBCompanyName;
+	myPath /= wstrAppTitle;
+
+	std::error_code myError;
+	if (fs::exists( myPath, myError) == false)
 	{
-		// Create the required directory
 		try
 		{
-		std::experimental::filesystem::create_directory(myPath);
+			fs::create_directories( myPath);
 		}
-		catch(const std::experimental::filesystem::filesystem_error& err)
-		{
-				wxMessageBox( err.code().message(), wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
-			}
-		}
-	
-	myPath /=wstrAppTitle;
-
-	if (!std::experimental::filesystem::exists(myPath))
-	{
-		// Create the required directory
-		try 
-			{
-				std::experimental::filesystem::create_directory(myPath);
-			}
-		catch(const std::experimental::filesystem::filesystem_error& err)
+		catch (const fs::filesystem_error & err)
 		{
 			wxMessageBox( err.code().message(), wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
 		}
 	}
-#endif
-	
+
 	return myPath;
 }
 
 
-std::experimental::filesystem::path HelpPath()
+fs::path HelpPath()
 {
-	std::experimental::filesystem::path myPath = wxStandardPaths::Get().GetExecutablePath().ToStdWstring();
+#ifdef __WXOSX_COCOA__
+	// The HTML help (with wxhelp.map) in the app bundle's Resources folder. Read only: nothing is created there.
+	fs::path myPath = wxStandardPaths::Get().GetResourcesDir().ToStdWstring();
+	myPath /= wstrMacHelpDir;
+	return myPath;
+#else
+	// The folder holding the executable, where the installer puts the help file
+	fs::path myPath = wxStandardPaths::Get().GetExecutablePath().ToStdWstring();
 
 	if (myPath.has_filename())
 	{
 		myPath.remove_filename();
 	}
 
-#ifdef __WXOSX_COCOA__   
-	myPath /= wstrMacHelpDir;
-
-	if (!std::experimental::filesystem::exists(myPath))
-	{
-		std::experimental::filesystem::create_directory(myPath);
-	}
-#endif
-
 	return myPath;
+#endif
 }
 
 
-std::experimental::filesystem::path AppConfigPath()
+fs::path AppConfigPath()
 {
-	std::experimental::filesystem::path myPath = AppDataPath();
+	fs::path myPath = AppDataPath();
 myPath /=wstrAppConfigDir;
 
-if (!std::experimental::filesystem::exists(myPath))
+if (!fs::exists(myPath))
 	{
 		// Create the required directory
 try
 		{
-			std::experimental::filesystem::create_directory(myPath);
+			fs::create_directory(myPath);
 		}
-		catch(const std::experimental::filesystem::filesystem_error& err)
+		catch(const fs::filesystem_error& err)
 		{
 			wxMessageBox( err.code().message(), wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
 		}
@@ -116,23 +103,19 @@ try
 }
 
 
-std::experimental::filesystem::path SpeechPath()
+fs::path SpeechPath()
 {
 #ifdef __WINDOWS__
-	std::experimental::filesystem::path myPath = wxStandardPaths::Get().GetExecutablePath().ToStdWstring();
+	fs::path myPath = wxStandardPaths::Get().GetExecutablePath().ToStdWstring();
 #else
-	std::experimental::filesystem::path myPath = wxStandardPaths::Get().GetExecutablePath().ToStdWstring();
-
-	if (myPath.has_filename())
-	{
-		myPath.remove_filename();
-	}
-
+	// The speech settings are saved, so they go in the data folder, not in the app bundle
+	fs::path myPath = AppDataPath();
 	myPath /= wstrSpeechDir;
 
-	if (!std::experimental::filesystem::exists(myPath))
+	std::error_code myError;
+	if (fs::exists( myPath, myError) == false)
 	{
-		std::experimental::filesystem::create_directory(myPath);
+		fs::create_directories( myPath, myError);
 	}
 #endif
 
@@ -140,19 +123,48 @@ std::experimental::filesystem::path SpeechPath()
 }
 
 
-std::experimental::filesystem::path ProtocolPath()
+void SeedDataFolder()
 {
-	std::experimental::filesystem::path myPath = AppDataPath();
+#ifdef __WXOSX_COCOA__
+	// The app bundle carries the supplied protocols and app configurations in Resources. Copy any that the data
+	// folder doesn't have yet; never overwrite one, so the user's changes are kept.
+	fs::path myResources = wxStandardPaths::Get().GetResourcesDir().ToStdWstring();
+	const std::pair <std::wstring, fs::path> myFolders[] = {
+		{ wstrProtocolDir, ProtocolPath() },
+		{ wstrAppConfigDir, AppConfigPath() } };
+
+	for (const auto & myFolder : myFolders)
+	{
+		std::error_code myError;
+		fs::directory_iterator it( myResources / myFolder.first, myError);
+
+		for (; (myError.value() == 0) && (it != fs::directory_iterator()); it.increment( myError))
+		{
+			fs::path myTarget = myFolder.second / it->path().filename();
+
+			if (it->is_regular_file( myError) && (fs::exists( myTarget, myError) == false))
+			{
+				fs::copy_file( it->path(), myTarget, myError);
+			}
+		}
+	}
+#endif
+}
+
+
+fs::path ProtocolPath()
+{
+	fs::path myPath = AppDataPath();
 	myPath /= wstrProtocolDir;
 
-	if (!std::experimental::filesystem::exists(myPath))
+	if (!fs::exists(myPath))
 	{
 		try
 		{
 			// Create the required directory
-			std::experimental::filesystem::create_directory(myPath);
+			fs::create_directory(myPath);
 		}
-		catch (const std::experimental::filesystem::filesystem_error& err)
+		catch (const fs::filesystem_error& err)
 		{
 			wxMessageBox(err.code().message(), wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
 		}
@@ -162,19 +174,19 @@ std::experimental::filesystem::path ProtocolPath()
 }
 
 
-std::experimental::filesystem::path SurfacePath()
+fs::path SurfacePath()
 {
-	std::experimental::filesystem::path myPath = AppDataPath();
+	fs::path myPath = AppDataPath();
 myPath /=wstrSurfaceDir;
 
-if (!std::experimental::filesystem::exists(myPath))
+if (!fs::exists(myPath))
 	{
 		try
 		{
 			// Create the required directory
-		std::experimental::filesystem::create_directory(myPath);
+		fs::create_directory(myPath);
 	}
-		catch(const std::experimental::filesystem::filesystem_error& err)
+		catch(const fs::filesystem_error& err)
 		{
 			wxMessageBox( err.code().message(), wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
 		}
@@ -184,19 +196,19 @@ if (!std::experimental::filesystem::exists(myPath))
 	}
 
 
-std::experimental::filesystem::path LogPath()
+fs::path LogPath()
 {
-	std::experimental::filesystem::path myPath = AppDataPath();
+	fs::path myPath = AppDataPath();
 	myPath /= wstrLogDir;
 
-	if (!std::experimental::filesystem::exists(myPath))
+	if (!fs::exists(myPath))
 	{
 		// Create the required directory
 		try
 		{
-			std::experimental::filesystem::create_directory(myPath);
+			fs::create_directory(myPath);
 		}
-		catch (const std::experimental::filesystem::filesystem_error& err)
+		catch (const fs::filesystem_error& err)
 		{
 			wxMessageBox(err.code().message(), wstrErrorTitle, wxOK | wxICON_EXCLAMATION);
 		}

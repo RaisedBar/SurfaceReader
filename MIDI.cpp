@@ -2,6 +2,9 @@
 // implementation of the MIDI utility class
 
 #include "MIDI.h"
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 
 
 MIDI::MIDI()
@@ -78,10 +81,11 @@ int nData1 = vMIDIBytes[ nPosition +1];
 int nData2 = vMIDIBytes[ nPosition +2];
 
 // We want to interpret note on/off pairs consistently, so we'll convert note off messages to note on with velocity zero
-if (nCmd == MIDI_CMD_NOTE_OFF)
+// (nCmd is the status byte's high nibble in place, e.g. 0x80; the MIDI_CMD_ constants are the nibble alone)
+if ((nCmd >> 4) == MIDI_CMD_NOTE_OFF)
 {
-nCmd = MIDI_CMD_NOTE_ON;
-nStatus = (nCmd << 4) + nChannel;
+nStatus = (MIDI_CMD_NOTE_ON << 4) + nChannel;
+nCmd = nStatus & MIDI_CODE_MASK;
 nData2 = 0;
 }
 
@@ -996,7 +1000,9 @@ if (vBytes.size() == 3)   // Single-message format
 int nData1 = vBytes[ 1];
 int nData2 = vBytes[ 2];
 
-switch (nCmd)
+// The MIDI_CMD_ constants are the status nibble alone, so compare with the shifted value: pitch bend never
+// matched before, so it was keyed with its changing fine byte and couldn't be defined
+switch (nCmd >> 4)
 {
 	// Messages where both data bytes are used to form an MSB/LSB pair
 case MIDI_CMD_PITCH_WHEEL:
@@ -1196,4 +1202,38 @@ unsigned int nBytePos = nNibbleCount / 2;
 }  // end if nPos > -1
 
 return nNibbleValue;
+}
+
+
+bool IsContinuousControlHash( const std::string & strHash)
+{
+	if (strHash.empty())
+	{
+		return false;
+	}
+
+	// Pitch bend: Mackie Control faders
+	if (strHash.compare( 0, strDoubleHashPrefix.length(), strDoubleHashPrefix) == 0)
+	{
+		return true;
+	}
+
+	// Nibble keys: a single control change (HUI V-Pots and jog wheel). HUI switches are two messages
+	// (zone, then port), so they have more nibbles and stay immediate.
+	if (strHash.compare( 0, strNibbleHashPrefix.length(), strNibbleHashPrefix) == 0)
+	{
+		std::string strControlChange = strNibbleHashPrefix + "11" + HASH_DELIMITER;
+		size_t nNibbles = std::count( strHash.begin(), strHash.end(), HASH_DELIMITER.at( 0));
+		return (strHash.compare( 0, strControlChange.length(), strControlChange) == 0) && (nNibbles <= 6);
+	}
+
+	// Short messages: control changes (faders, V-Pots, jog wheels, pedals) and pitch bend
+	if (std::isdigit( (unsigned char) strHash.at( 0)))
+	{
+		int nStatus = std::atoi( strHash.c_str());
+		return ((nStatus & MIDI_CODE_MASK) == (MIDI_CMD_CONTROL_CHANGE << 4))
+			|| ((nStatus & MIDI_CODE_MASK) == (MIDI_CMD_PITCH_WHEEL << 4));
+	}
+
+	return false;
 }

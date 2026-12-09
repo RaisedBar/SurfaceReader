@@ -19,7 +19,6 @@
 #include <wx/msw/winundef.h>
 
 #include <boost/lexical_cast.hpp>
-using boost::bad_lexical_cast;
 
 
 #define MIDI_CODE_MASK  0xf0
@@ -57,6 +56,8 @@ using boost::bad_lexical_cast;
 const unsigned int SHORT_MIDI_MESSAGE_LENGTH = 3;
 // Virtual ports
 const int VP_PORT_ID = 1000;
+// A Windows MIDI Services loopback that replaced a loopMIDI port; the saved port name is the DAW's end
+const int MS_PORT_ID = 1001;
 
 // Location of ID bytes within a SysEx header:
 const int DEFAULT_MANUFACTURER_POSITION = 1;
@@ -207,5 +208,10 @@ std::string SysExHash( std::vector <unsigned char> myMessage);
 unsigned int nAddressBytes;
 std::vector <unsigned char> vMIDIBytes;
 };
+
+// True for a control whose key (see MIDI::MIDIHash) is for a stream of values rather than a button: pitch bend,
+// or a single control change (faders, V-Pots, jog wheels, pedals). HUI switches, which are two control changes
+// (zone, then port), are buttons.
+bool IsContinuousControlHash( const std::string & strHash);
 
 #endif  // MIDI_H

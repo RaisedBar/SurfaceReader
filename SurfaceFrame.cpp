@@ -66,6 +66,79 @@ void myTaskBarIcon::OnLeftButtonDClick(wxTaskBarIconEvent&)
 }
 
 
+#include "MidiServices.h"
+#include "UiStyle.h"
+#include <algorithm>
+
+#ifdef __WINDOWS__
+#include <TlHelp32.h>
+
+namespace
+{
+	// The DAW end of the Windows MIDI Services loopback a surface port uses, if it uses one:
+	// a virtual port is "<surface> hardware" or "<surface> display" (fitted to WinMM's name length, as
+	// MIDIWidget::VirtualPortName does); a port that replaced a loopMIDI port keeps the loopMIDI name.
+	void AddMidiServicesPort( int nPortID, const std::string & strPortName, const std::string & strSurfaceName, const std::string & strSuffix, std::set <std::string> & myNames)
+	{
+		if (nPortID == VP_PORT_ID)
+		{
+			myNames.insert( MidiServices::FitPortName( strSurfaceName, MidiServices::nMaxPortName - strSuffix.size()) + strSuffix);
+		}
+		else if (nPortID == MS_PORT_ID)
+		{
+			myNames.insert( MidiServices::FitPortName( strPortName));
+		}
+	}
+
+	// For both SurfaceParameters and MIDISurface, which have the same accessors
+	template <class T>
+	void AddMidiServicesPorts( T & mySurface, std::set <std::string> & myNames)
+	{
+		std::string strSurfaceName( wxString( mySurface.GetSurfaceName()).utf8_str());
+		AddMidiServicesPort( mySurface.GetHardwareOutID(), mySurface.GetHardwareOutName(), strSurfaceName, strVirtualOutSuffix, myNames);
+		AddMidiServicesPort( mySurface.GetDisplayInID(), mySurface.GetDisplayInName(), strSurfaceName, strVirtualInSuffix, myNames);
+	}
+
+	bool IsProcessRunning( const wchar_t * szExeName)
+	{
+		HANDLE hSnapshot = CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0);
+		if (hSnapshot == INVALID_HANDLE_VALUE)
+		{
+			return false;
+		}
+		PROCESSENTRY32W myEntry { sizeof( myEntry) };
+		bool blnFound = false;
+		for (BOOL blnMore = Process32FirstW( hSnapshot, &myEntry); blnMore && (blnFound == false); blnMore = Process32NextW( hSnapshot, &myEntry))
+		{
+			blnFound = (_wcsicmp( myEntry.szExeFile, szExeName) == 0);
+		}
+		CloseHandle( hSnapshot);
+		return blnFound;
+	}
+
+	// True if a MIDI input or output port with this name exists (ignoring RtMidi's index suffix)
+	bool PortExists( const std::string & strName)
+	{
+		try
+		{
+			RtMidiIn myIn;
+			RtMidiOut myOut;
+			return (FindPortByName( myIn, strName) >= 0) || (FindPortByName( myOut, strName) >= 0);
+		}
+		catch ( RtMidiError &)
+		{
+			return false;
+		}
+	}
+
+	std::wstring Utf8ToWide( const std::string & strText)
+	{
+		return wxString::FromUTF8( strText.c_str()).ToStdWstring();
+	}
+}
+#endif  // __WINDOWS__
+
+
 SurfaceFrame::SurfaceFrame(const wxString& title, bool EncryptionMode):
 wxFrame(NULL, wxID_ANY, title),
 Speech(new RBSpeech()),
@@ -75,12 +148,17 @@ Apps( new AppCollection()),
 blnEncryptionMode( EncryptionMode),
 blnLogging( false)
 {
+#ifdef __WINDOWS__
+	// Lets speech reach Narrator and other screen readers through UI Automation notifications
+	Speech->SetAnnounceWindow( GetHWND());
+#endif
+
 	// Load user options
 	LoadOptions();
 
 	// Initialise the help system
 #ifdef __WINDOWS__
-std::experimental::filesystem::path myHelpPath( HelpPath());
+fs::path myHelpPath( HelpPath());
 wstrHelpFileName = HelpPath().generic_wstring();
 	wstrHelpFileName.append( wstrCHMHelpFile);
 pHelpController = new wxCHMHelpController;
@@ -142,22 +220,33 @@ SetAcceleratorTable(wxatKeys);
 // create a menu bar
 InitMenus();
 	
-        // Set up the rest of the UI
-	myPanel = new wxPanel(this, -1);
-	wxBoxSizer * hBox = new wxBoxSizer(wxHORIZONTAL);
-  
-wxBoxSizer * hListSizer= new wxBoxSizer(wxHORIZONTAL);
-wxStaticText * lblSurfaces = new wxStaticText( this, wxID_ANY, wstrSurfacesPrompt, wxPoint( LEFT_MARGIN, TOP_MARGIN), wxSize( NORMAL_WIDTH, -1));
-lbxSurfaces = new SurfaceList( this, ID_SURFACE_LIST_BOX,  &SurfacePointers, Protocols, wxPoint( SURFACE_LIST_LEFT, TOP_MARGIN), wxSize( NORMAL_WIDTH, -1));
-hListSizer->Add(lblSurfaces, 0, wxEXPAND);
-	hListSizer->Add( lbxSurfaces, 0, wxEXPAND);
-hBox->Add( hListSizer, 0, wxEXPAND);
+        // Set up the rest of the UI. Everything sits on one panel, which gives the window its proper
+	// background and keyboard navigation; the surface list on the left, the surfaces' displays on the right.
+	myPanel = new wxPanel(this, wxID_ANY);
+	// No name of its own: it is only a container (wxWidgets would otherwise expose it as "panel")
+	myPanel->SetLabel( wxEmptyString);
+	const int nGap = FromDIP( 10);
 
-	  // Sizer to hold the display information
-myDisplaySizer= new wxBoxSizer(wxVERTICAL);
-hBox->Add( myDisplaySizer, wxEXPAND);
+// The label is created immediately before the list, so screen readers use it as the list's name
+wxBoxSizer * vListSizer = new wxBoxSizer( wxVERTICAL);
+wxStaticText * lblSurfaces = new wxStaticText( myPanel, wxID_ANY, wstrSurfacesPrompt);
+lbxSurfaces = new SurfaceList( myPanel, ID_SURFACE_LIST_BOX,  &SurfacePointers, Protocols, wxDefaultPosition, FromDIP( wxSize( 260, 200)));
+vListSizer->Add( lblSurfaces, 0, wxBOTTOM, FromDIP( 4));
+vListSizer->Add( lbxSurfaces, 1, wxEXPAND);
+
+	  // Each display adds a row: its name, then its contents, which take the remaining width
+myDisplaySizer = new wxFlexGridSizer( 2, FromDIP( wxSize( 8, 8)));
+myDisplaySizer->AddGrowableCol( 1);
+
+wxBoxSizer * hPanelSizer = new wxBoxSizer( wxHORIZONTAL);
+hPanelSizer->Add( vListSizer, 0, wxEXPAND | wxALL, nGap);
+hPanelSizer->Add( myDisplaySizer, 1, wxEXPAND | wxTOP | wxRIGHT | wxBOTTOM, nGap);
+myPanel->SetSizer( hPanelSizer);
+
+wxBoxSizer * hBox = new wxBoxSizer( wxHORIZONTAL);
+hBox->Add( myPanel, 1, wxEXPAND);
 	SetSizer( hBox);
-  hBox->Fit( this);
+  hBox->SetSizeHints( this);
 lbxSurfaces->SetFocus();
 
 // We want to show what the application is up to
@@ -394,12 +483,11 @@ wstrAppName = wstrDefaultAppName;
 			}
 
 // Speak the active mode for the selected surface
-	DolphinReturnCode dpReturn;
 	std::wstring wstrOut = lbxSurfaces->GetStringSelection().ToStdWstring();
 	wstrOut.append( wstrSpace);
 wstrOut.append( wstrMode);
 
-Speech->Speak( wstrOut, true, dpReturn);
+Speech->Speak( wstrOut, true);
 
 // Actually update the status bar
 wstrOut = wstrMode.append( wstrSpacedDash).append( wstrProtocolName);
@@ -428,8 +516,10 @@ for (unsigned int i = 0; (i < nSurfaceCount); i++)
 
 void SurfaceFrame::ClearDisplays()
 {
-// Remove all of the display components from the sizer
-	myDisplaySizer->Clear();
+// Remove all of the display components from the sizer, deleting them too:
+// Clear() without true left them on the window, where they stayed visible and leaked
+	myDisplaySizer->Clear( true);
+	myPanel->Layout();
 // Empty the map of displays
 	myDisplays.clear();
 }
@@ -438,6 +528,17 @@ void SurfaceFrame::ClearDisplays()
 bool SurfaceFrame::OpenSurfacePorts( SurfacePointer pMySurface)
 		{
 bool blnResult = true;
+
+#ifdef __WINDOWS__
+// A surface's virtual and migrated ports are Windows MIDI Services loopbacks, which last only until
+// Windows restarts (unless the PC has a MIDI configuration file), so create any that are missing
+std::set <std::string> myLoopbacks;
+AddMidiServicesPorts( *pMySurface, myLoopbacks);
+if (myLoopbacks.empty() == false)
+{
+	EnsureMidiServicesPorts( myLoopbacks, false);
+}
+#endif
 std::string strErrors;
 wxString strReportTitle = strPortError;
 strReportTitle.append( pMySurface->GetLabel());
@@ -469,7 +570,178 @@ if (blnResult == false)
 }
 
 
-		void SurfaceFrame::CloseSurfacePorts(SurfacePointer pMySurface)
+		void SurfaceFrame::EnsureMidiServicesPorts( const std::set <std::string> & myDawPortNames, bool blnRemoveUnused)
+{
+#ifdef __WINDOWS__
+	if (MidiServices::IsAvailable() == false)
+	{
+		return;
+	}
+
+	std::vector <MidiServices::Loopback> vLoopbacks;
+	if (MidiServices::ListLoopbacks( vLoopbacks) == false)
+	{
+		return;  // the ports that are missing are reported when the surfaces open them
+	}
+
+	std::wstring wstrErrors;
+	std::vector <std::string> vCreated;
+	for (const std::string & strName : myDawPortNames)
+	{
+		bool blnExists = std::any_of( vLoopbacks.begin(), vLoopbacks.end(), [&] (const MidiServices::Loopback & myLoopback)
+		{
+			return (myLoopback.strNameB == strName);
+		});
+
+		if (blnExists == false)
+		{
+			std::string strError;
+			if (MidiServices::CreateLoopback( strName, strError))
+			{
+				vCreated.push_back( MidiServices::SurfaceReaderPortName( strName));
+			}
+			else
+			{
+				wstrErrors += Utf8ToWide( strName) + L": " + Utf8ToWide( strError) + L"\n";
+			}
+		}
+	}
+
+	// Remove the loopbacks SurfaceReader made that no surface uses any more
+	if (blnRemoveUnused)
+	{
+		for (const MidiServices::Loopback & myLoopback : vLoopbacks)
+		{
+			if ((myLoopback.strNameA == MidiServices::SurfaceReaderPortName( myLoopback.strNameB))
+				&& (myDawPortNames.count( myLoopback.strNameB) == 0))
+			{
+				std::string strError;
+				MidiServices::RemoveLoopback( myLoopback.strAssociationID, strError);
+			}
+		}
+	}
+
+	// New loopbacks take a moment to appear as MIDI 1.0 ports; wait (up to 3 seconds) so they can be opened
+	for (int nTries = 0; (vCreated.empty() == false) && (nTries < 60); nTries++)
+	{
+		vCreated.erase( std::remove_if( vCreated.begin(), vCreated.end(), PortExists), vCreated.end());
+		if (vCreated.empty() == false)
+		{
+			wxMilliSleep( 50);
+		}
+	}
+
+	if (wstrErrors.empty() == false)
+	{
+		wxMessageBox( wstrMidiServicesPortError + wstrErrors, wstrMidiServicesTitle, wxOK | wxICON_ERROR);
+	}
+#endif
+}
+
+
+void SurfaceFrame::UpdateMidiServicesPorts()
+{
+#ifdef __WINDOWS__
+	std::set <std::string> myNames;
+	for (SurfacePointer & pSurface : SurfacePointers)
+	{
+		AddMidiServicesPorts( *pSurface, myNames);
+	}
+	EnsureMidiServicesPorts( myNames, true);
+#endif
+}
+
+
+std::wstring SurfaceFrame::MigrateFromLoopMidi( std::vector <SurfaceParameters> & vSurfaces)
+{
+#ifdef __WINDOWS__
+	if ((MidiServices::IsAvailable() == false)
+		|| myOptions.GetMidiServicesSeen())
+	{
+		return std::wstring();
+	}
+
+	// The ports the surfaces share with the DAW that aren't Windows MIDI Services loopbacks yet:
+	// on Windows those are always virtual cables, normally loopMIDI ports
+	std::set <std::string> myCables;
+	for (SurfaceParameters & myParameters : vSurfaces)
+	{
+		for (std::pair <int, std::string> myPort : { std::make_pair( myParameters.GetHardwareOutID(), myParameters.GetHardwareOutName()),
+			std::make_pair( myParameters.GetDisplayInID(), myParameters.GetDisplayInName()) })
+		{
+			std::string strBase = PortBaseName( myPort.second);
+			if ((myPort.first != VP_PORT_ID)
+				&& (myPort.first != MS_PORT_ID)
+				&& (strBase.empty() == false))
+			{
+				myCables.insert( strBase);
+			}
+		}
+	}
+
+	if (myCables.empty())
+	{
+		// Nothing to replace: a new installation, or one that never used loopMIDI
+		myOptions.SetMidiServicesSeen( true);
+		SaveOptions();
+		return std::wstring();
+	}
+
+	std::wstring wstrPorts;
+	for (const std::string & strCable : myCables)
+	{
+		wstrPorts += L"    " + Utf8ToWide( strCable) + L"\n";
+	}
+
+	// Two ports can't share a name, so loopMIDI's must be gone before the replacements are made
+	std::vector <MidiServices::Loopback> vLoopbacks;
+	MidiServices::ListLoopbacks( vLoopbacks);
+	auto IsInUseElsewhere = [&] (const std::string & strCable)
+	{
+		bool blnIsLoopback = std::any_of( vLoopbacks.begin(), vLoopbacks.end(), [&] (const MidiServices::Loopback & myLoopback)
+		{
+			return (myLoopback.strNameB == strCable);
+		});
+		return (blnIsLoopback == false) && PortExists( strCable);
+	};
+
+	while (IsProcessRunning( L"loopMIDI.exe")
+		|| std::any_of( myCables.begin(), myCables.end(), IsInUseElsewhere))
+	{
+		if (wxMessageBox( wstrQuitLoopMidiPrompt1 + wstrPorts + wstrQuitLoopMidiPrompt2, wstrMidiServicesTitle, wxOK | wxCANCEL | wxICON_INFORMATION) != wxOK)
+		{
+			return std::wstring();  // asked again next time
+		}
+	}
+
+	// Each of these ports is now a loopback: the DAW keeps the old name, and SurfaceReader opens its own end
+	for (SurfaceParameters & myParameters : vSurfaces)
+	{
+		std::string strHardwareOut = PortBaseName( myParameters.GetHardwareOutName());
+		if ((myParameters.GetHardwareOutID() != VP_PORT_ID) && myCables.count( strHardwareOut))
+		{
+			myParameters.SetHardwareOutID( MS_PORT_ID);
+			myParameters.SetHardwareOutName( strHardwareOut);
+		}
+
+		std::string strDisplayIn = PortBaseName( myParameters.GetDisplayInName());
+		if ((myParameters.GetDisplayInID() != VP_PORT_ID) && myCables.count( strDisplayIn))
+		{
+			myParameters.SetDisplayInID( MS_PORT_ID);
+			myParameters.SetDisplayInName( strDisplayIn);
+		}
+	}
+
+	myOptions.SetMidiServicesSeen( true);
+	SaveOptions();
+	return wstrPorts;
+#else
+	return std::wstring();
+#endif
+}
+
+
+void SurfaceFrame::CloseSurfacePorts(SurfacePointer pMySurface)
 		{
 			pMySurface->CloseHardwareThru();
 		pMySurface->CloseDisplayThru();
@@ -575,11 +847,11 @@ Close( true);
 
 bool SurfaceFrame::DeleteSurfaceFiles()
 	{
-		    std::experimental::filesystem::path myPath( SurfacePath());
+		    fs::path myPath( SurfacePath());
 	
   try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return false;
 	}  // if exists
@@ -589,16 +861,16 @@ bool SurfaceFrame::DeleteSurfaceFiles()
 	  return false;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		  return false;
   }
           
 // Directory exists so process the contents
-  std::experimental::filesystem::directory_iterator end_itr; // Default ctor yields past-the-end
+  fs::directory_iterator end_itr; // Default ctor yields past-the-end
 
-for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr; ++i )
+for (fs::directory_iterator i( myPath); i != end_itr; ++i )
 {
     // Skip if not a file
     if (! is_regular_file( i->status() ) ) 
@@ -612,9 +884,9 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 	// File matches, so delete it
 		try
 		{
-			std::experimental::filesystem::remove(i->path());
+			fs::remove(i->path());
 		}
-				catch (const std::experimental::filesystem::filesystem_error &error)
+				catch (const fs::filesystem_error &error)
 					{
 						wxMessageBox(error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 												return false;
@@ -627,11 +899,11 @@ return true;
 
 void SurfaceFrame::SaveSurfaces()
 {
-std::experimental::filesystem::path myPath( SurfacePath());
+fs::path myPath( SurfacePath());
 	
   try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return;
 	}  // if exists
@@ -641,7 +913,7 @@ std::experimental::filesystem::path myPath( SurfacePath());
 	  return;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		  return;
@@ -682,31 +954,35 @@ SaveData <SurfaceParameters> (myParameters, myPath, false);
 bool SurfaceFrame::LoadSurfaces()
 {
 	bool blnResult = true;
-std::experimental::filesystem::path myPath( SurfacePath());
+fs::path myPath( SurfacePath());
 std::vector <std::string> vFailedFiles;
 
 try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return false;
 	}  // if exists
 	
-	if (! std::experimental::filesystem::is_directory( myPath))      // myPath must be a directory?
+	if (! fs::is_directory( myPath))      // myPath must be a directory?
       {
 	  return false;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 return false;
   }
           
 // Directory exists so process the contents
-  std::experimental::filesystem::directory_iterator end_itr; // Default ctor yields past-the-end
+  fs::directory_iterator end_itr; // Default ctor yields past-the-end
 
-for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr; ++i )
+// Read every surface's settings first, so that any loopMIDI ports can be moved to Windows MIDI Services
+// and the loopbacks created before any surface opens its ports
+std::vector <SurfaceParameters> vSurfaces;
+
+for (fs::directory_iterator i( myPath); i != end_itr; ++i )
 {
     // Skip if not a file
     if (! is_regular_file( i->status() ) ) 
@@ -725,6 +1001,35 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 			bool blnProtocolExists = Protocols->ProtocolExists(myParameters.GetProtocolID());
 
 			if (blnProtocolExists)
+			{
+				vSurfaces.push_back( myParameters);
+			}  // end if protocol exists
+		}
+		catch (boost::archive::archive_exception &)
+		{
+blnSuccess = false;
+blnResult = false;
+vFailedFiles.push_back( i->path().filename().generic_string());
+		}
+}  // end if match
+}  // end for
+
+std::wstring wstrMigratedPorts = MigrateFromLoopMidi( vSurfaces);
+
+#ifdef __WINDOWS__
+// Create the loopbacks the surfaces need, and remove SurfaceReader's old ones that none of them uses
+{
+	std::set <std::string> myLoopbacks;
+	for (SurfaceParameters & myParameters : vSurfaces)
+	{
+		AddMidiServicesPorts( myParameters, myLoopbacks);
+	}
+	EnsureMidiServicesPorts( myLoopbacks, true);
+}
+#endif
+
+for (SurfaceParameters & myParameters : vSurfaces)
+{
 			{
 				// Look up the name strings for the loaded AppConfig and Protocol
 				try
@@ -747,8 +1052,7 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 
 				// Add the new surface to the master vector
 				ActiveProduct myProduct;
-				DolphinProduct dpProduct;
-				Speech->GetActiveProduct(myProduct, dpProduct);
+				Speech->GetActiveProduct( myProduct);
 
 				SurfacePointer pSurface(new MIDISurface(this, myProduct, &myParameters, Protocols, Apps));
 				SurfacePointers.push_back(pSurface);
@@ -761,16 +1065,15 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 
 				// Update the surface list
 				lbxSurfaces->Append(SurfacePointers.at(SurfacePointers.size() - 1)->GetSurfaceName());
-			}  // end if protocol exists
-		}
-		catch (boost::archive::archive_exception & myException)
-		{
-blnSuccess = false;
-blnResult = false;
-vFailedFiles.push_back( i->path().filename().generic_string());
-		}
-}  // end if match
+			}
 }  // end for
+
+if (wstrMigratedPorts.empty() == false)
+{
+	// Save the surfaces with their new ports, then tell the user what changed
+	SaveSurfaces();
+	wxMessageBox( wstrMidiServicesMigrated1 + wstrMigratedPorts + wstrMidiServicesMigrated2, wstrMidiServicesTitle, wxOK | wxICON_INFORMATION);
+}
     
 // Display the names of any files that failed to load
 if (vFailedFiles.size() > 0)
@@ -798,11 +1101,11 @@ return blnResult;
 
 bool SurfaceFrame::DeleteAppConfigFiles()
 	{
-			std::experimental::filesystem::path myPath( AppConfigPath());
+			fs::path myPath( AppConfigPath());
 	
   try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return false;
 	}  // if exists
@@ -812,19 +1115,19 @@ bool SurfaceFrame::DeleteAppConfigFiles()
 	  return false;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		  return false;
   }
           
 // Directory exists so process the contents
-  std::experimental::filesystem::directory_iterator end_itr; // Default ctor yields past-the-end
+  fs::directory_iterator end_itr; // Default ctor yields past-the-end
 
-for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr; ++i )
+for (fs::directory_iterator i( myPath); i != end_itr; ++i )
 {
     // Skip if not a file
-    if (! std::experimental::filesystem::is_regular_file( i->status() ) ) 
+    if (! fs::is_regular_file( i->status() ) ) 
 		{
 			continue;
 	}
@@ -836,9 +1139,9 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 				// File matches, so delete it
 		try
 		{
-			std::experimental::filesystem::remove(i->path());
+			fs::remove(i->path());
 		}
-		catch (const std::experimental::filesystem::filesystem_error &error)
+		catch (const fs::filesystem_error &error)
 		{
 			wxMessageBox(error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 			return false;
@@ -851,11 +1154,11 @@ return true;
 
 void SurfaceFrame::SaveAppConfigs()
 {
-std::experimental::filesystem::path myPath( AppConfigPath());
+fs::path myPath( AppConfigPath());
 	
   try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return;
 	}  // if exists
@@ -865,7 +1168,7 @@ std::experimental::filesystem::path myPath( AppConfigPath());
 	  return;
 	}  // if directory
 	  }  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		  return;
@@ -909,12 +1212,12 @@ SaveData <AppConfig> ( myAppConfig, myPath, false);
 bool SurfaceFrame::LoadAppConfigs()
 {
 bool blnResult = true;
-std::experimental::filesystem::path myPath( AppConfigPath());
+fs::path myPath( AppConfigPath());
 std::vector <std::string> vFailedFiles;
 
 try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return false;
 	}  // if exists
@@ -924,19 +1227,19 @@ try
 	  return false;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 return false;
   }
           
 // Directory exists so process the contents
-  std::experimental::filesystem::directory_iterator end_itr; // Default ctor yields past-the-end
+  fs::directory_iterator end_itr; // Default ctor yields past-the-end
 
-for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr; ++i )
+for (fs::directory_iterator i( myPath); i != end_itr; ++i )
 {
     // Skip if not a file
-    if (! std::experimental::filesystem::is_regular_file( i->status() ) ) 
+    if (! fs::is_regular_file( i->status() ) ) 
 		{
 			continue;
 	}
@@ -951,7 +1254,7 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 					std::wstring wstrProtocolID(strProtocolID.begin(), strProtocolID.end());
 					Apps->Add(myAppConfig.GetAppName(), wstrProtocolID, myAppConfig);
 }
-				catch (boost::archive::archive_exception & myException)
+				catch (boost::archive::archive_exception &)
 		{
 blnResult = false;
 vFailedFiles.push_back( i->path().filename().generic_string());
@@ -971,7 +1274,7 @@ vFailedFiles.push_back( i->path().filename().generic_string());
 							std::wstring wstrProtocolID(strProtocolID.begin(), strProtocolID.end());
 							Apps->Add(myAppConfig.GetAppName(), wstrProtocolID, myAppConfig);
 						}
-						catch (boost::archive::archive_exception & myException)
+						catch (boost::archive::archive_exception &)
 		{
 blnResult = false;
 vFailedFiles.push_back( i->path().filename().generic_string());
@@ -1001,11 +1304,11 @@ wxMessageBox( wstrErrorText, wstrErrorTitle, wxOK | wxICON_ERROR);
 
 bool SurfaceFrame::DeleteProtocolFiles()
 	{
-		std::experimental::filesystem::path myPath( ProtocolPath());
+		fs::path myPath( ProtocolPath());
 	
   try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return false;
 	}  // if exists
@@ -1015,19 +1318,19 @@ bool SurfaceFrame::DeleteProtocolFiles()
 	  return false;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		  return false;
   }
           
 // Directory exists so process the contents
-  std::experimental::filesystem::directory_iterator end_itr; // Default ctor yields past-the-end
+  fs::directory_iterator end_itr; // Default ctor yields past-the-end
 
-for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr; ++i )
+for (fs::directory_iterator i( myPath); i != end_itr; ++i )
 {
     // Skip if not a file
-    if (! std::experimental::filesystem::is_regular_file( i->status() ) ) 
+    if (! fs::is_regular_file( i->status() ) ) 
 		{
 			continue;
 	}
@@ -1039,9 +1342,9 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 	// File matches, so delete it
 		try
 		{
-			std::experimental::filesystem::remove(i->path());
+			fs::remove(i->path());
 		}
-				catch (const std::experimental::filesystem::filesystem_error &error)
+				catch (const fs::filesystem_error &error)
 			{
 				wxMessageBox(error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 				return false;
@@ -1054,11 +1357,11 @@ for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr;
 
 void SurfaceFrame::SaveProtocols()
 {
-std::experimental::filesystem::path myPath( ProtocolPath());
+fs::path myPath( ProtocolPath());
 	
   try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return;
 	}  // if exists
@@ -1068,7 +1371,7 @@ std::experimental::filesystem::path myPath( ProtocolPath());
 	  return;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		  return;
@@ -1109,12 +1412,12 @@ SaveData <SurfaceProtocol> (myProtocol, myPath, false);
 bool SurfaceFrame::LoadProtocols()
 {
 	bool blnResult = true;
-			std::experimental::filesystem::path myPath( ProtocolPath().c_str());
+			fs::path myPath( ProtocolPath().c_str());
 std::vector <std::string> vFailedFiles;
 
 try
   {
-    if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+    if (! fs::exists( myPath))    // does the path actually exist?
     {
       return false;
 	}  // if exists
@@ -1124,19 +1427,19 @@ try
 	  return false;
 	}  // if directory
 	}  // end try
-  catch (const std::experimental::filesystem::filesystem_error &error)
+  catch (const fs::filesystem_error &error)
   {
     	  wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 return false;
   }
           
 // Directory exists so process the contents
-  std::experimental::filesystem::directory_iterator end_itr; // Default ctor yields past-the-end
+  fs::directory_iterator end_itr; // Default ctor yields past-the-end
 
-for (std::experimental::filesystem::directory_iterator i( myPath); i != end_itr; ++i )
+for (fs::directory_iterator i( myPath); i != end_itr; ++i )
 {
     // Skip if not a file
-    if (! std::experimental::filesystem::is_regular_file( i->status() ) ) 
+    if (! fs::is_regular_file( i->status() ) ) 
 		{
 			continue;
 	}
@@ -1206,13 +1509,13 @@ void SurfaceFrame::AddDisplay( std::wstring wstrDisplayLabel)
 {}
 
 
-bool SurfaceFrame::CopyDir( std::experimental::filesystem::path const & source, std::experimental::filesystem::path const & destination)
+bool SurfaceFrame::CopyDir( fs::path const & source, fs::path const & destination)
 {
         try
     {
         // Check whether the function call is valid
-        if ((! std::experimental::filesystem::exists(source)) 
-			||  (!std::experimental::filesystem::is_directory(source)))
+        if ((! fs::exists(source)) 
+			||  (!fs::is_directory(source)))
 {
             std::string strErr = "Source directory ";
 			strErr.append( source.string());
@@ -1221,7 +1524,7 @@ bool SurfaceFrame::CopyDir( std::experimental::filesystem::path const & source, 
 			return false;
         }
         
-if(std::experimental::filesystem::exists( destination))
+if(fs::exists( destination))
         {
             std::string strErr = "Destination directory ";
 			strErr.append( destination.string());
@@ -1231,7 +1534,7 @@ return false;
         }
 
 // Create the destination directory
-        if(!std::experimental::filesystem::create_directory(destination))
+        if(!fs::create_directory(destination))
         {
             std::string strErr = "Unable to create destination directory";
 			strErr.append( destination.string());
@@ -1239,7 +1542,7 @@ return false;
 return false;
         }
     }
-    catch(std::experimental::filesystem::filesystem_error const & e)
+    catch(fs::filesystem_error const & e)
     {
         std::string strErr = e.what();
 		wxMessageBox( strErr, wstrErrorTitle, wxOK | wxICON_ERROR);	
@@ -1247,14 +1550,14 @@ return false;
     }
     // Iterate through the source directory
     for(
-        std::experimental::filesystem::directory_iterator file(source);
-        file != std::experimental::filesystem::directory_iterator(); ++file
+        fs::directory_iterator file(source);
+        file != fs::directory_iterator(); ++file
     )
     {
         try
         {
-            std::experimental::filesystem::path current(file->path());
-            if(std::experimental::filesystem::is_directory(current))
+            fs::path current(file->path());
+            if(fs::is_directory(current))
             {
                 // Found directory: Recursion
                 if(! CopyDir( current, destination / current.filename()))
@@ -1265,10 +1568,10 @@ return false;
             else
             {
                 // Found file: Copy
-                std::experimental::filesystem::copy_file( current, destination / current.filename());
+                fs::copy_file( current, destination / current.filename());
             }
         }
-        catch(std::experimental::filesystem::filesystem_error const & e)
+        catch(fs::filesystem_error const & e)
         {
             std::string strErr = e.what();
         	wxMessageBox( strErr, wstrErrorTitle, wxOK | wxICON_ERROR);	
@@ -1278,7 +1581,7 @@ return false;
 }
 
 
-void SurfaceFrame::ShowLog( std::experimental::filesystem::path myPath, bool blnIsEncrypted)
+void SurfaceFrame::ShowLog( fs::path myPath, bool blnIsEncrypted)
 {
 	std::ifstream myFile( myPath.generic_string().c_str());
 	std::string strContents;
@@ -1319,9 +1622,10 @@ void SurfaceFrame::ShowLog( std::experimental::filesystem::path myPath, bool bln
 
 void SurfaceFrame::OnNewProtocol(wxCommandEvent& event)
 {
-	boost::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol());
+	std::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol());
 	ProtocolWizard myProtocolWizard( this, true, pProtocol, blnEncryptionMode, Protocols, pHelpController);
 
+UiStyle::ApplyWizardSpacing( &myProtocolWizard);
 if (myProtocolWizard.RunWizard( myProtocolWizard.GetSurfacePage()))
 {
 	if (myProtocolWizard.GetSurfacePage()->TransferDataFromWindow())
@@ -1340,8 +1644,7 @@ SaveProtocols();
 
 // Add a new Surface to the Surface vector
 ActiveProduct myProduct;
-DolphinProduct dpProduct;
-Speech->GetActiveProduct(myProduct, dpProduct);
+Speech->GetActiveProduct( myProduct);
 
 SurfacePointer pSurface(new MIDISurface(this, myProduct, &myProtocolWizard.GetSurfaceParameters(), Protocols, Apps));
 SurfacePointers.push_back(pSurface);
@@ -1448,11 +1751,11 @@ return;
 	AppConfig myAppConfig;
 	myAppConfig.SetAppName( wstrAppName);
 myAppConfig.SetProtocolID( strProtocolID);
-boost::shared_ptr <AppConfig> pAppConfig( new AppConfig (myAppConfig));
+std::shared_ptr <AppConfig> pAppConfig( new AppConfig (myAppConfig));
 
 // Populate the control structure from the defaults
 	SurfaceProtocol myProtocol = Protocols->GetProtocol( strProtocolID);
-boost::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol (myProtocol));
+std::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol (myProtocol));
 
 pAppConfig->SetHardwareControls( pProtocol->GetHardwareControls());
 pAppConfig->SetDisplays( pProtocol->GetDisplays());
@@ -1460,6 +1763,7 @@ pAppConfig->SetDisplays( pProtocol->GetDisplays());
 // Allow the user to define the desired behaviour for this application
 AppConfigWizard myAppConfigWizard( this, true, pAppConfig, pProtocol, Speech, JawsCache, pHelpController);
 			
+UiStyle::ApplyWizardSpacing( &myAppConfigWizard);
 if (myAppConfigWizard.RunWizard( myAppConfigWizard.GetActionsPage()))
 {
 	pAppConfig = myAppConfigWizard.GetAppConfig();
@@ -1483,12 +1787,12 @@ void SurfaceFrame::OnImportProtocol( wxCommandEvent& event)
 
         if (myFileImportDlg.ShowModal() == wxID_OK)
     {
-std::experimental::filesystem::path mySourcePath( myFileImportDlg.GetPath().ToStdString());
-	  		 std::experimental::filesystem::path myTargetPath( ProtocolPath());
+fs::path mySourcePath( myFileImportDlg.GetPath().ToStdString());
+	  		 fs::path myTargetPath( ProtocolPath());
 		  myTargetPath /= myFileImportDlg.GetFilename().ToStdWstring();
 
-if ((std::experimental::filesystem::exists( myTargetPath))    
-&& (! std::experimental::filesystem::is_directory( myTargetPath)))
+if ((fs::exists( myTargetPath))    
+&& (! fs::is_directory( myTargetPath)))
       {
 		  std::string strErr = myTargetPath.generic_string();
 		  strErr.append( strOverwritePrompt);
@@ -1501,7 +1805,7 @@ return;
 
 		  try
 	{
-		copy_file( mySourcePath, myTargetPath, std::experimental::filesystem::copy_options::overwrite_existing);
+		copy_file( mySourcePath, myTargetPath, fs::copy_options::overwrite_existing);
 }
 		catch( ...)
 		{
@@ -1522,13 +1826,13 @@ void SurfaceFrame::OnImportAppConfig( wxCommandEvent& event)
 
         if (myFileImportDlg.ShowModal() == wxID_OK)
     {
-std::experimental::filesystem::path mySourcePath( myFileImportDlg.GetPath().ToStdString());
-	  		 std::experimental::filesystem::path myTargetPath( AppConfigPath());
+fs::path mySourcePath( myFileImportDlg.GetPath().ToStdString());
+	  		 fs::path myTargetPath( AppConfigPath());
 
 		  myTargetPath /= myFileImportDlg.GetFilename().ToStdWstring();
 
-if ((std::experimental::filesystem::exists( myTargetPath))    
-&& (! std::experimental::filesystem::is_directory( myTargetPath)))
+if ((fs::exists( myTargetPath))    
+&& (! fs::is_directory( myTargetPath)))
       {
 		  std::string strErr = myTargetPath.generic_string();
 		  strErr.append( strOverwritePrompt);
@@ -1541,7 +1845,7 @@ return;
 
 		  try
 	{
-		copy_file( mySourcePath, myTargetPath, std::experimental::filesystem::copy_options::overwrite_existing);
+		copy_file( mySourcePath, myTargetPath, fs::copy_options::overwrite_existing);
 }
 		catch( ...)
 		{
@@ -1557,16 +1861,16 @@ return;
 
 void SurfaceFrame::OnExportProtocol( wxCommandEvent& event)
 {
-std::experimental::filesystem::path mySourcePath( ProtocolPath());
+fs::path mySourcePath( ProtocolPath());
 wxDirDialog myFileExportDlg(this, wstrExportProtocolPrompt, mySourcePath.generic_string(), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
 myFileExportDlg.CenterOnParent();
 
         if (myFileExportDlg.ShowModal() == wxID_OK)
     {
-		std::experimental::filesystem::path myTargetPath( myFileExportDlg.GetPath().ToStdString());
+		fs::path myTargetPath( myFileExportDlg.GetPath().ToStdString());
 
-if ((std::experimental::filesystem::exists( myTargetPath))    
-&& (std::experimental::filesystem::is_directory( myTargetPath)))
+if ((fs::exists( myTargetPath))    
+&& (fs::is_directory( myTargetPath)))
         {
 myTargetPath /= wstrProtocolDir;
 
@@ -1589,16 +1893,16 @@ try
 
 void SurfaceFrame::OnExportAppConfig( wxCommandEvent& event)
 {
-std::experimental::filesystem::path mySourcePath( AppConfigPath());
+fs::path mySourcePath( AppConfigPath());
 wxDirDialog myFileExportDlg(this, wstrExportProtocolPrompt, mySourcePath.generic_string(), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
 myFileExportDlg.CenterOnParent();
 
         if (myFileExportDlg.ShowModal() == wxID_OK)
     {
-		std::experimental::filesystem::path myTargetPath( myFileExportDlg.GetPath().ToStdString());
+		fs::path myTargetPath( myFileExportDlg.GetPath().ToStdString());
 
-if ((std::experimental::filesystem::exists( myTargetPath))    
-&& (std::experimental::filesystem::is_directory( myTargetPath)))
+if ((fs::exists( myTargetPath))    
+&& (fs::is_directory( myTargetPath)))
         {
 myTargetPath /= wstrAppConfigDir;
 
@@ -1693,11 +1997,12 @@ wxMessageBox( wstrNoAppConfigError, wstrErrorTitle, wxOK | wxICON_ERROR);
 return;
 }  // end catch
 
-boost::shared_ptr <AppConfig> pAppConfig( new AppConfig(myAppConfig));
-boost::shared_ptr <SurfaceProtocol> pProtocol(new SurfaceProtocol(Protocols->GetProtocol(strProtocolID)));
+std::shared_ptr <AppConfig> pAppConfig( new AppConfig(myAppConfig));
+std::shared_ptr <SurfaceProtocol> pProtocol(new SurfaceProtocol(Protocols->GetProtocol(strProtocolID)));
 
 	 AppConfigWizard myAppConfigWizard( this, true, pAppConfig, pProtocol, Speech, JawsCache, pHelpController);
 			
+UiStyle::ApplyWizardSpacing( &myAppConfigWizard);
 if (myAppConfigWizard.RunWizard( myAppConfigWizard.GetActionsPage()))
 {
 	pAppConfig = myAppConfigWizard.GetAppConfig();
@@ -1755,7 +2060,7 @@ blnProtocolExists = false;
 	
 	if (blnProtocolExists)
 		{
-boost::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol (myProtocol));
+std::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol (myProtocol));
 			
 			if ((pProtocol->IsEncrypted()) && (blnEncryptionMode == false))
 	{
@@ -1764,7 +2069,7 @@ wxMessageBox( wstrEncryptedProtocolError, wstrErrorTitle, wxOK | wxICON_ERROR);
 	else
 	{
 // Get the surface parameters to keep the wizard happy
-		boost::shared_ptr<SurfaceParameters> pParameters( new SurfaceParameters());
+		std::shared_ptr<SurfaceParameters> pParameters( new SurfaceParameters());
 
 pParameters->SetSurfaceName( SurfacePointers.at( nMySelection)->GetSurfaceName());
 pParameters->SetProtocolID( SurfacePointers.at( nMySelection)->GetProtocolID());
@@ -1781,6 +2086,7 @@ pParameters->SetSurfaceMode( SurfacePointers.at( nMySelection)->GetWidgetMode())
 // Edit the protocol
 EditProtocolWizard myProtocolEdit(this, true, pProtocol, pParameters, blnEncryptionMode, pHelpController);
 
+UiStyle::ApplyWizardSpacing( &myProtocolEdit);
 if (myProtocolEdit.RunWizard( myProtocolEdit.GetSysExPage()))
 {
 	// Update the map of available protocols
@@ -1816,7 +2122,7 @@ if (nMySelection < 0)   // No selection in list box
 
 std::wstring wstrSurfaceName; 
 std::string strProtocolID = SurfacePointers.at( nMySelection)->GetProtocolID();
-				boost::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol (Protocols->GetProtocol( strProtocolID)));
+				std::shared_ptr <SurfaceProtocol> pProtocol( new SurfaceProtocol (Protocols->GetProtocol( strProtocolID)));
 
 if ((pProtocol->IsEncrypted()) && (blnEncryptionMode == false))
 	{
@@ -1931,6 +2237,7 @@ void SurfaceFrame::OnSurfaceAdd(wxCommandEvent& event)
 {
  				SurfaceWizard mySurfaceWizard( this, Protocols, pHelpController, true);
 
+UiStyle::ApplyWizardSpacing( &mySurfaceWizard);
 if (mySurfaceWizard.RunWizard( mySurfaceWizard.GetSurfacePage()))
 {
 	
@@ -1963,8 +2270,7 @@ myParameters.SetAppConfigName( wstrEmpty);
 
 					// Create a new surface and add it to the vector
 				ActiveProduct myProduct;
-DolphinProduct dpProduct;
-										Speech->GetActiveProduct( myProduct, dpProduct);
+										Speech->GetActiveProduct( myProduct);
 
 SurfacePointer pSurface( new MIDISurface(this, myProduct, &myParameters, Protocols, Apps));
 							SurfacePointers.push_back( pSurface);
@@ -2171,14 +2477,12 @@ if (nMySelection < 0)
 		}
 		
 std::wstring wstrOldName = lbxSurfaces->GetStringSelection().ToStdWstring();
-RBInputBox * RenameSurfaceDlg = new RBInputBox( wstrAppTitle, wstrRenameSurfacePrompt, wstrOldName);
+// On the stack: the dialog used to be leaked whenever the rename was cancelled
+RBInputBox RenameSurfaceDlg( wstrAppTitle, wstrRenameSurfacePrompt, wstrOldName);
 		
-		if (RenameSurfaceDlg ->ShowModal() == wxID_OK)
+		if (RenameSurfaceDlg.ShowModal() == wxID_OK)
 		{
-			std::wstring wstrNewName = RenameSurfaceDlg ->GetText();
-
-			// Tidy up
-			RenameSurfaceDlg->Destroy(); 	
+			std::wstring wstrNewName = RenameSurfaceDlg.GetText();
 			
 			if (wstrNewName.empty())
 {
@@ -2193,9 +2497,30 @@ RBInputBox * RenameSurfaceDlg = new RBInputBox( wstrAppTitle, wstrRenameSurfaceP
 			}
 
 // Rename the surface with the new name
-SurfacePointers.at( nMySelection)->SetSurfaceName( wstrNewName);
+SurfacePointer pSurface = SurfacePointers.at( nMySelection);
+bool blnVirtualPorts = ((pSurface->GetHardwareOutID() == VP_PORT_ID) || (pSurface->GetDisplayInID() == VP_PORT_ID));  // named after the surface
+
+if (blnVirtualPorts)
+{
+	// Virtual ports are named after the surface, so they have to be closed and opened again under the new name
+	pSurface->StopDisplayProcessing();
+	pSurface->StopHardwareProcessing();
+	CloseSurfacePorts( pSurface);
+}
+
+pSurface->SetSurfaceName( wstrNewName);
 				lbxSurfaces->SetString( nMySelection, wstrNewName);
 			SaveSurfaces();
+
+if (blnVirtualPorts)
+{
+	UpdateMidiServicesPorts();  // makes the newly named ports and removes the old ones
+	if (OpenSurfacePorts( pSurface))
+	{
+		pSurface->ResumeDisplayProcessing();
+		pSurface->ResumeHardwareProcessing();
+	}
+}
 }  // end if OK button
 }
 
@@ -2222,7 +2547,7 @@ lDelay = 0;
 	{
 		lDelay = boost::lexical_cast <long> (wstrDelay); 
 }
-catch(bad_lexical_cast &)
+catch(boost::bad_lexical_cast &)
 {
 wxMessageBox( wstrReadDisplayDelayError, wstrErrorTitle, wxOK | wxICON_ERROR);
 }
@@ -2268,6 +2593,8 @@ i++;
 					
 				lbxSurfaces->Delete( nMySelection);
 		SaveSurfaces();
+		// Remove the surface's Windows MIDI Services ports if no other surface uses them
+		UpdateMidiServicesPorts();
 		UpdateStatusBar();
 		}  // if not empty
 	}  // if user confirms
@@ -2288,11 +2615,10 @@ SurfacePointers.at( nMySelection)->SetWidgetMode( ID_LIVE_MODE);
 SaveSurfaces();
 UpdateStatusBar();
 
-DolphinReturnCode dpReturn;
 	std::wstring wstrMessage = lbxSurfaces->GetStringSelection().ToStdWstring();
 	wstrMessage.append( wstrSpace);
 wstrMessage.append( wstrLiveMode);
-Speech->Speak( wstrMessage, true, dpReturn);
+Speech->Speak( wstrMessage, true);
 }
 
 		
@@ -2309,11 +2635,10 @@ SurfacePointers.at( nMySelection)->SetWidgetMode( ID_ID_MODE);
 SaveSurfaces();
 UpdateStatusBar();
 
-DolphinReturnCode dpReturn;
 	std::wstring wstrMessage = lbxSurfaces->GetStringSelection().ToStdWstring();
 	wstrMessage.append( wstrSpace);
 wstrMessage.append( wstrIDMode);
-Speech->Speak( wstrMessage, true, dpReturn);
+Speech->Speak( wstrMessage, true);
 }
 
 
@@ -2330,11 +2655,10 @@ SurfacePointers.at( nMySelection)->SetWidgetMode( ID_SCREEN_READER_MODE);
 SaveSurfaces();
 UpdateStatusBar();
 
-DolphinReturnCode dpReturn;
 	std::wstring wstrMessage = lbxSurfaces->GetStringSelection().ToStdWstring();
 wstrMessage.append( wstrSpace);
 wstrMessage.append( wstrScreenReaderMode);
-Speech->Speak( wstrMessage, true, dpReturn);
+Speech->Speak( wstrMessage, true);
 }
 
 
@@ -2351,11 +2675,10 @@ SurfacePointers.at( nMySelection)->SetWidgetMode( ID_CONFIG_MODE);
 SaveSurfaces();
 UpdateStatusBar();
 
-DolphinReturnCode dpReturn;
 	std::wstring wstrMessage = lbxSurfaces->GetStringSelection().ToStdWstring();
 	wstrMessage.append( wstrSpace);
 wstrMessage.append( wstrConfigMode);
-Speech->Speak( wstrMessage, true, dpReturn);
+Speech->Speak( wstrMessage, true);
 }
 
 
@@ -2425,7 +2748,7 @@ return;
 		else
 		{
 			// Decrypt and display the log
-std::experimental::filesystem::path myPath = LogPath();
+fs::path myPath = LogPath();
 std::string strFileName = lbxSurfaces->GetStringSelection().ToStdString();
 strFileName.append( strLogExtension);
 myPath /= strFileName;
@@ -2435,7 +2758,7 @@ ShowLog( myPath, true);
 	else
 	{
 		// Display the log
-		std::experimental::filesystem::path myPath = LogPath();
+		fs::path myPath = LogPath();
 		std::string strFileName = lbxSurfaces->GetStringSelection().ToStdString();
 strFileName.append( strLogExtension);
 myPath /= strFileName;
@@ -2450,7 +2773,7 @@ void SurfaceFrame::OnHelpContents(wxCommandEvent& event)
 	{
 		pHelpController->DisplayContents();
 	}
-	catch (const std::experimental::filesystem::filesystem_error &error)
+	catch (const fs::filesystem_error &error)
 				{
 					wxMessageBox(error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 									}
@@ -2513,7 +2836,7 @@ ClearDisplays();
 // Identify the selected surface and its protocol
 std::wstring wstrSurfaceName = lbxSurfaces->GetStringSelection().ToStdWstring();
 std::string strProtocolID = SurfacePointers.at( nMySelection)->GetProtocolID();
-	boost::shared_ptr<SurfaceProtocol> pProtocol( new SurfaceProtocol (Protocols->GetProtocol( strProtocolID)));
+	std::shared_ptr<SurfaceProtocol> pProtocol( new SurfaceProtocol (Protocols->GetProtocol( strProtocolID)));
 
 for (unsigned int i = 0; i < pProtocol->GetDisplayCount(); i++)
 {
@@ -2603,10 +2926,10 @@ myReport->Destroy();
 bool SurfaceFrame::LoadOptions()
 {
 	    bool blnResult = false;
-		std::experimental::filesystem::path myPath( AppDataPath());
+		fs::path myPath( AppDataPath());
 myPath /= wstrOptionsFileName;
 
-if ((std::experimental::filesystem::exists(myPath))
+if ((fs::exists(myPath))
 	&& (is_regular_file(myPath)))
 {
 	try
@@ -2632,11 +2955,11 @@ return blnResult;
 bool SurfaceFrame::SaveOptions()
 {
 	bool blnResult = false;
-	std::experimental::filesystem::path myPath( AppDataPath());
+	fs::path myPath( AppDataPath());
 	
 	try
 	{
-		if (! std::experimental::filesystem::exists( myPath))    // does the path actually exist?
+		if (! fs::exists( myPath))    // does the path actually exist?
 		{
 			return blnResult;
 		}  // if exists
@@ -2646,7 +2969,7 @@ bool SurfaceFrame::SaveOptions()
 			return blnResult;
 		}  // if directory
 	}  // end try
-	catch (const std::experimental::filesystem::filesystem_error &error)
+	catch (const fs::filesystem_error &error)
 	{
 		wxMessageBox( error.what(), wstrErrorTitle, wxOK | wxICON_ERROR);
 		return blnResult;
@@ -2657,7 +2980,6 @@ bool SurfaceFrame::SaveOptions()
 	
 	 try
 	 {
-		 myOptions.SetStartSized( mySurfaceFrame->GetStartSized());	 
 		 SaveData <SurfaceReaderOptions> ( myOptions, myPath, false);
 		 		 	 return true;
 	 }
@@ -2670,52 +2992,47 @@ bool SurfaceFrame::SaveOptions()
 
 // Event handlers for handling surface updates
 
-void SurfaceFrame::onSpeechUpdate(wxCommandEvent& event)
+void SurfaceFrame::onSpeechUpdate(wxThreadEvent& event)
     {
-        SpeechObject * pSpeechObj = new SpeechObject();
-pSpeechObj = 		dynamic_cast <SpeechObject*> (event.GetEventObject());
-std::wstring wstrOut = pSpeechObj->GetMsg();
+        SpeechObject mySpeechObj = event.GetPayload<SpeechObject>();
+std::wstring wstrOut = mySpeechObj.GetMsg();
 
 if (wstrOut.empty())
 	{
 		return;
 }
 
-			DolphinReturnCode dpReturn;
-			Speech->Speak( wstrOut, pSpeechObj->Interrupt(), dpReturn);
+			Speech->Speak( wstrOut, mySpeechObj.Interrupt());
 }
- 
 
-void SurfaceFrame::onScreenReaderCall(wxCommandEvent& event)
+
+void SurfaceFrame::onScreenReaderCall(wxThreadEvent& event)
 {
-SRFunctionObject * pSRFunctionObj = new SRFunctionObject();
-pSRFunctionObj = 		dynamic_cast <SRFunctionObject*> (event.GetEventObject());
-	
-HRESULT hr = Speech->ExecuteAction( pSRFunctionObj->GetFunctionName(), pSRFunctionObj->GetActionType());
+SRFunctionObject mySRFunctionObj = event.GetPayload<SRFunctionObject>();
+
+HRESULT hr = Speech->ExecuteAction( mySRFunctionObj.GetFunctionName(), mySRFunctionObj.GetActionType());
 }
 
 
-void SurfaceFrame::onHotSpotCall(wxCommandEvent& event)
+void SurfaceFrame::onHotSpotCall(wxThreadEvent& event)
     {
-HotSpotObject * pHSC = new HotSpotObject();
-pHSC = 		dynamic_cast <HotSpotObject*> (event.GetEventObject());
+HotSpotObject myHSC = event.GetPayload<HotSpotObject>();
 
-HRESULT hr = Speech->ExecuteHotSpot( pHSC->GetHSCFileName(), pHSC->GetSpotName());
-} 
+HRESULT hr = Speech->ExecuteHotSpot( myHSC.GetHSCFileName(), myHSC.GetSpotName());
+}
 
 
-void SurfaceFrame::OnDisplayUpdate(wxCommandEvent& event)
+void SurfaceFrame::OnDisplayUpdate(wxThreadEvent& event)
 {
-DisplayObject * pDisplay = dynamic_cast <DisplayObject*> (event.GetEventObject());
+DisplayObject myDisplay = event.GetPayload<DisplayObject>();
 
-		if (pDisplay->IsLEDLamp())
+		if (myDisplay.IsLEDLamp())
 		{
-// delete pDisplay;
 			return;
 		}
 
-	std::wstring wstrLabel = pDisplay->GetLabel();
-std::wstring wstrContents = pDisplay->GetContents();
+	std::wstring wstrLabel = myDisplay.GetLabel();
+std::wstring wstrContents = myDisplay.GetContents();
 
 if ((wstrLabel.empty())
 	|| (wstrContents.empty()))
@@ -2734,33 +3051,37 @@ if ((wstrLabel.empty())
 				// Create new display elements
 DisplayElement myDisplayElement;
 
-myDisplayElement.ElementSizer = new wxBoxSizer(wxHORIZONTAL);
+myDisplayElement.ElementSizer = nullptr;  // the label and contents go straight into the display grid
 
+// The label is created immediately before its text box, which takes its accessible name from it
 std::wstring wstrElementLabel = wstrLabel;
-myDisplayElement.DisplayLabel = new wxStaticText(this, wxID_ANY, wstrElementLabel, wxPoint( DISPLAY_LABEL_LEFT, -1), wxSize( NORMAL_WIDTH, -1));
+myDisplayElement.DisplayLabel = new wxStaticText( myPanel, wxID_ANY, wstrElementLabel);
 myDisplayElement.DisplayContents = NULL;
 
-		if (pDisplay->GetLineCount() > 1)
+int nLines = (myDisplay.GetLineCount() > 1) ? myDisplay.GetLineCount() : 1;
+		if (nLines > 1)
 		{
-			myDisplayElement.DisplayContents = new RBTextCtrl( this, wxID_ANY, wstrEmpty, wxPoint( DISPLAY_CONTENTS_LEFT, -1), wxSize( TEXT_WIDTH, -1), wxTE_READONLY | wxTE_MULTILINE | wxTE_NO_VSCROLL);
+			myDisplayElement.DisplayContents = new RBTextCtrl( myPanel, wxID_ANY, wstrEmpty, wxDefaultPosition, wxDefaultSize, wxTE_READONLY | wxTE_MULTILINE | wxTE_NO_VSCROLL);
 }
 		else
 {
-myDisplayElement.DisplayContents = new RBTextCtrl( this, wxID_ANY, wstrEmpty, wxPoint( DISPLAY_CONTENTS_LEFT, -1), wxSize( TEXT_WIDTH, -1), wxTE_READONLY);
+myDisplayElement.DisplayContents = new RBTextCtrl( myPanel, wxID_ANY, wstrEmpty, wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
 }
-				
-wxFont myFont = 		wxSystemSettings::GetFont(wxSYS_OEM_FIXED_FONT);
-myDisplayElement.DisplayContents->SetFont( myFont);
+
+// Monospaced, so the display's columns line up as on the surface, at the user's normal text size.
+// (It used the OEM fixed font, a small bitmap font that doesn't scale with the display.)
+myDisplayElement.DisplayContents->SetFont( UiStyle::DisplayFont( this));
+// Wide enough for a typical display line, and tall enough for all of a multi-line display's lines
+myDisplayElement.DisplayContents->SetMinSize( wxSize( FromDIP( 420), myDisplayElement.DisplayContents->GetCharHeight() * nLines + FromDIP( 10)));
 myDisplayElement.DisplayContents->SetValue( wstrContents);
 myDisplayElement.DisplayContents->SetInsertionPoint( 0);   // Always position the cursor at the start
-// myDisplayElement.DisplayContents->Refresh();
 
-// Add the new display components to their own sizer
-myDisplayElement.ElementSizer->Add( myDisplayElement.DisplayLabel, wxEXPAND);
-myDisplayElement.ElementSizer->Add( myDisplayElement.DisplayContents, wxEXPAND);
-// Add the new display element to the overall display sizer
-myDisplaySizer->Add( myDisplayElement.ElementSizer, wxEXPAND);
-myDisplaySizer->AddSpacer( 25);
+myDisplaySizer->Add( myDisplayElement.DisplayLabel, 0, (nLines > 1) ? wxALIGN_TOP : wxALIGN_CENTER_VERTICAL);
+myDisplaySizer->Add( myDisplayElement.DisplayContents, 1, wxEXPAND);
+myPanel->Layout();
+// Grow the window if the new display doesn't fit
+wxSize myNeeded = GetBestSize();
+SetSize( wxSize( std::max( GetSize().x, myNeeded.x), std::max( GetSize().y, myNeeded.y)));
 
 // Make sure that the new controls appear in the UI
 myDisplayElement.DisplayLabel->Enable();
@@ -2787,17 +3108,15 @@ lbxSurfaces->MoveAfterInTabOrder( myDisplayPair.second.DisplayContents);
 		it->second.DisplayContents->SetFocus();
 	}
 
-	// delete pDisplay;
 }
 
 
-void SurfaceFrame::onStatusUpdate( wxCommandEvent& event)
+void SurfaceFrame::onStatusUpdate( wxThreadEvent& event)
 {
-StatusObject * pStatus = dynamic_cast <StatusObject*> (event.GetEventObject());
+StatusObject myStatus = event.GetPayload<StatusObject>();
 
-if (pStatus->GetMode().empty())
+if (myStatus.GetMode().empty())
 		{
-// delete pDisplay;
 			return;
 		}
 
@@ -2817,7 +3136,9 @@ void SurfaceFrame::OnToggleDisplays( wxCommandEvent& event)
 			else
 			{
 			// Set focus to the first text box
-			myDisplays.at( 0).DisplayContents->SetFocus();
+			// The first display. myDisplays is keyed by display name, so at( 0) made a string from a
+			// null pointer, and F7 crashed SurfaceReader whenever there was a display.
+			myDisplays.begin()->second.DisplayContents->SetFocus();
 }
 				}
 }
@@ -2828,15 +3149,15 @@ void SurfaceFrame::OnToggleDisplays( wxCommandEvent& event)
 	BEGIN_EVENT_TABLE(SurfaceFrame, wxFrame)
 // Surface updates
 // On-screen display update from a surface
-EVT_COMMAND(SURFACE_UPDATE_ID, wxEVT_COMMAND_TEXT_UPDATED, SurfaceFrame::OnDisplayUpdate)
+EVT_THREAD(SURFACE_UPDATE_ID, SurfaceFrame::OnDisplayUpdate)
 	// Speech update from a surface
-EVT_COMMAND  (SPEECH_UPDATE_ID, wxEVT_COMMAND_TEXT_UPDATED, SurfaceFrame::onSpeechUpdate)
+EVT_THREAD(SPEECH_UPDATE_ID, SurfaceFrame::onSpeechUpdate)
 // Call a hot spot
-	EVT_COMMAND(HOT_SPOT_CALL_ID, wxEVT_COMMAND_TEXT_UPDATED, SurfaceFrame::onHotSpotCall)
+	EVT_THREAD(HOT_SPOT_CALL_ID, SurfaceFrame::onHotSpotCall)
 // Call a screen-reader function
-	EVT_COMMAND(SCREEN_READER_FUNCTION_CALL_ID, wxEVT_COMMAND_TEXT_UPDATED, SurfaceFrame::onScreenReaderCall)
+	EVT_THREAD(SCREEN_READER_FUNCTION_CALL_ID, SurfaceFrame::onScreenReaderCall)
 // Update the status bar
-EVT_COMMAND(STATUS_UPDATE_ID, wxEVT_COMMAND_TEXT_UPDATED, SurfaceFrame::onStatusUpdate)	
+EVT_THREAD(STATUS_UPDATE_ID, SurfaceFrame::onStatusUpdate)
 
 // AppConfig wizard
 	// EVT_WIZARD_FINISHED(wxID_ANY, SurfaceFrame::OnAppConfigWizardFinished)

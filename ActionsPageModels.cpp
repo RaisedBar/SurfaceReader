@@ -8,7 +8,7 @@
 // ActionsTreeModel
 // ----------------------------------------------------------------------------
 
-ActionsTreeModel::ActionsTreeModel( wxString wxstrRootTitle, std::map <std::string , MessageDefinition> * pHardwareControls, boost::shared_ptr <AppConfig> pAppConfig)
+ActionsTreeModel::ActionsTreeModel( wxString wxstrRootTitle, std::map <std::string , MessageDefinition> * pHardwareControls, std::shared_ptr <AppConfig> pAppConfig)
 {
 pMyHardwareControls = pHardwareControls;
 pMyAppConfig = pAppConfig;
@@ -28,9 +28,8 @@ m_root->Append( myControlNode);
 
 void ActionsTreeModel::AddScreenReaderNodes( ActionsTreeModelNode * myControlNode, std::string strHash, MessageDefinition myMessage)
 {
-for  (unsigned int i =ID_JAWS; i <= ID_MAC; i++)
+for (ActiveProduct myActiveProduct : arrActionProducts)
 {
-ActiveProduct myActiveProduct = static_cast<ActiveProduct>( i); 	
 ActionsTreeModelNode * myScreenReaderNode = new ActionsTreeModelNode( myControlNode, GetActiveProductName( myActiveProduct), SPEECH_LEVEL);
 AddSurfaceModeNodes( myScreenReaderNode, strHash, myMessage);
 myControlNode->Append( myScreenReaderNode);
@@ -366,27 +365,21 @@ case ID_SYSTEMACCESS:
 	}
 	break;
 
-case ID_WindowEyes:
-	{
-		return wstrWE;
-	}
-	break;
-
 case ID_NVDA:
 	{
 		return wstrNVDA;
 	}
 	break;
 
-case ID_DOLPHIN:
-{
-		return wstrDolphin;
-	}
-	break;
-
 case ID_MAC:
 {
 return wstrMac;
+	}
+break;
+
+case ID_NARRATOR:
+{
+return wstrNarrator;
 	}
 break;
 
@@ -498,24 +491,19 @@ if (wstrName.compare( wstrSA) == 0)
 		return ID_SYSTEMACCESS;
 	}
 	
-if (wstrName.compare( wstrWE) == 0)
-{
-		return ID_WindowEyes;
-	}
-	
 if (wstrName.compare( wstrNVDA) == 0)
 {
 		return ID_NVDA;
 	}
 	
-if (wstrName.compare( wstrDolphin) == 0)
-{
-		return ID_DOLPHIN;
-	}
-	
 if (wstrName.compare( wstrMac) == 0)
 {
 		return ID_MAC;
+	}
+
+if (wstrName.compare( wstrNarrator) == 0)
+{
+		return ID_NARRATOR;
 	}
 	
 return myProduct;

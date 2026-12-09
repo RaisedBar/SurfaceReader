@@ -10,7 +10,7 @@
 
 
 
-ActionPicker::ActionPicker(const wxString & title, const wxString &wxstrControlName, boost::shared_ptr<AppConfig> pAppConfig, boost::shared_ptr<RBSpeech> pSpeech, boost::shared_ptr<JawsCacheType> pJawsCache)
+ActionPicker::ActionPicker(const wxString & title, const wxString &wxstrControlName, std::shared_ptr<AppConfig> pAppConfig, std::shared_ptr<RBSpeech> pSpeech, std::shared_ptr<JawsCacheType> pJawsCache)
        : wxDialog(NULL, -1, title, wxDefaultPosition, wxSize(250, 230)),
 	   pMyAppConfig( new AppConfig()),
 pMySpeech( new RBSpeech()),
@@ -21,7 +21,7 @@ pMySpeech = pSpeech;
 pMyJawsCache = pJawsCache;
 	
 myOldActiveProduct =myActiveProduct; 	
-  pMySpeech->GetActiveProduct( myActiveProduct, myDolphinProduct);
+  pMySpeech->GetActiveProduct( myActiveProduct);
     
 wxPanel *myPanel = new wxPanel(this, -1);
 // Tree of defined actions and parameters
@@ -42,10 +42,10 @@ wxBoxSizer *HBox1 = new wxBoxSizer(wxHORIZONTAL);
 HBox1->Add( wxtActionPicker, 0, wxEXPAND);
 
 // Buttons 
-btnActionProperties = new wxButton(myPanel, ID_PROPERTIES_BUTTON, wstrPropertiesButtonName, wxDefaultPosition, wxSize(70, 30));
-btnOK = new wxButton(myPanel, wxID_OK, wstrOKButtonName, wxDefaultPosition, wxSize(70, 30));
+btnActionProperties = new wxButton(myPanel, ID_PROPERTIES_BUTTON, wstrPropertiesButtonName);
+btnOK = new wxButton(myPanel, wxID_OK, wstrOKButtonName);
 btnOK->SetDefault();  
-btnCancel = new wxButton(myPanel, wxID_CANCEL, wstrCancelButtonName, wxDefaultPosition, wxSize(70, 30));
+btnCancel = new wxButton(myPanel, wxID_CANCEL, wstrCancelButtonName);
 
   wxBoxSizer *HBox2 = new wxBoxSizer(wxHORIZONTAL);
 HBox2->Add(btnActionProperties, 0, wxEXPAND);     
@@ -61,7 +61,6 @@ vBox->SetSizeHints( this );
 myPanel->Fit();
 vBox->Fit( myPanel);
 Centre();
-this->Maximize();
 
 TogglePropertiesButton( wxtActionPicker->GetFocusedItem());
 }
@@ -289,7 +288,7 @@ else
 	{
 		try
 			{
-				myNewSurfaceAction.SetScreenReaderActionType( myScreenReaderFunctionsDlg->GetActionTypeFromAction( myScreenReaderFunctionsDlg->GetAction( myScreenReaderFunctionsDlg->GetFunctionName())));
+				myNewSurfaceAction.SetScreenReaderActionType( myScreenReaderFunctionsDlg->GetActionTypeFromAction( myScreenReaderFunctionsDlg->GetAction( myScreenReaderFunctionsDlg->GetActionName())));
 		}
 catch( ...)
 {
@@ -462,12 +461,6 @@ case ID_NVDA:
 	}
 	break;
 
-case ID_DOLPHIN:
-{
-		ListDolphinActions();
-	}
-	break;
-
 default:
 {
 		return;
@@ -507,11 +500,11 @@ if (it != myActionInformation.first.end())
 {
 	int nField = it->second;
 //iterate through the vector of actions, the second item in the ActionInfoType pair.
-	ActionInfoTypeIterator it2;
-	ActionInfoType CurrentAction;
-	BOOST_FOREACH(CurrentAction, myActionInformation.second);
+	// The old BOOST_FOREACH here ended in a stray semicolon, so the loop body was empty and
+	// only the last action was ever added to the tree
+	for (const ActionInfoType & CurrentAction : myActionInformation.second)
 	{
-		it2 =CurrentAction.find(nField);
+		ActionInfoType::const_iterator it2 = CurrentAction.find(nField);
 		if (it2 !=CurrentAction.end())
 		{
 std::wstring wstrFieldValue;
@@ -544,10 +537,6 @@ void ActionPicker::ListSAActions()
 	
 void ActionPicker::ListNVDAActions()
 {}
-
-
-		void ActionPicker::ListDolphinActions()
-		{}
 
 
 		// We need to implement an event table in which the events received by an ActionPicker are routed to their respective handler functions 
