@@ -2885,7 +2885,7 @@ bool MIDISurface::ResumeDisplayProcessing()
 
 	try
 	{
-		m_DisplayMIDIIn	->setCallback( &HardwareCallback, (void*) this);
+		m_DisplayMIDIIn	->setCallback( &DisplayCallback, (void*) this);
 	}
 	catch( ...)
 	{
