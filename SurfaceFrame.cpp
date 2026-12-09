@@ -444,7 +444,7 @@ strReportTitle.append( pMySurface->GetLabel());
 strReportTitle.append( strSpacedColon);
 strReportTitle.append( strNewLine);
 
-						if (pMySurface->OpenDisplayThru( pMySurface->GetDisplayInID(), pMySurface->GetDisplayOutID()) == false)
+						if (pMySurface->OpenDisplayThru() == false)
 							{
 // Gather error messages to form an overall error report
 strErrors.append( GetPortErrorReport( pMySurface));
@@ -452,7 +452,7 @@ pMySurface->ClearPortErrors();
 blnResult = false;
 	}
 	
-	if (pMySurface->OpenHardwareThru( pMySurface->GetHardwareInID(), pMySurface->GetHardwareOutID()) == false)
+	if (pMySurface->OpenHardwareThru() == false)
 												{
 // Gather error messages to form an overall error report
 strErrors.append( GetPortErrorReport( pMySurface));
@@ -462,7 +462,7 @@ blnResult = false;
 		
 if (blnResult == false)
 	{
-		wxMessageBox( strReportTitle.append( strErrors), wstrErrorTitle, wxOK | wxICON_ERROR);	
+		wxMessageBox( strReportTitle.append( wxString::FromUTF8( strErrors)), wstrErrorTitle, wxOK | wxICON_ERROR);	
 			}
 
 			return blnResult;
@@ -493,7 +493,7 @@ strReportTitle.append( strNewLine);
 std::string strErrors = GetPortErrorReport( SurfacePointers.at( i));
 SurfacePointers.at( i)->ClearPortErrors();
 
-wxMessageBox( strReportTitle.append( strErrors), wstrErrorTitle, wxOK | wxICON_ERROR);	
+wxMessageBox( strReportTitle.append( wxString::FromUTF8( strErrors)), wstrErrorTitle, wxOK | wxICON_ERROR);	
 }  // end if errors
 else   // Enable processing
 {

@@ -331,7 +331,7 @@ return strName;
 					int nSelected = lbxMIDIIn->GetSelection();
 if (nSelected >= 0)
 	{
-		return lbxMIDIIn->GetStringSelection().ToStdString();
+		return std::string( lbxMIDIIn->GetStringSelection().ToUTF8().data());
 	}
 else
 	{
@@ -378,7 +378,7 @@ return strName;
 	int nSelected = lbxMIDIOut->GetSelection();
 if (nSelected >= 0)
 	{
-		return lbxMIDIOut->GetStringSelection().ToStdString();
+		return std::string( lbxMIDIOut->GetStringSelection().ToUTF8().data());
 	}
 else
 	{
@@ -405,7 +405,7 @@ MIDIInputs = new RtMidiIn();
 
 for (unsigned int nID = 0; nID < MIDIInputs->getPortCount(); nID++)
 			{
-lbxMIDIIn->Append( MIDIInputs->getPortName( nID));
+lbxMIDIIn->Append( wxString::FromUTF8( MIDIInputs->getPortName( nID)));
 }  // end for
 
 	delete MIDIInputs;
@@ -428,7 +428,7 @@ wxMessageBox( error.getMessage(), wstrErrorTitle, wxOK | wxICON_ERROR);
 	
 for (unsigned int nID = 0; nID < MIDIInputs->getPortCount(); nID++)
 			{
-				lbxMIDIIn->Append( MIDIInputs->getPortName( nID));
+				lbxMIDIIn->Append( wxString::FromUTF8( MIDIInputs->getPortName( nID)));
 
 if (nID == nDeviceID)
 	{
@@ -455,7 +455,7 @@ void MIDIDialog::ListMIDIOutPorts()
 
 	for (unsigned int nID = 0; nID < MIDIOutputs->getPortCount(); nID++)
 			{
-				lbxMIDIOut->Append( MIDIOutputs->getPortName( nID));
+				lbxMIDIOut->Append( wxString::FromUTF8( MIDIOutputs->getPortName( nID)));
 			}  // end for
 // 	delete MIDIOutputs;
 }
@@ -477,7 +477,7 @@ wxMessageBox( error.getMessage(), wstrErrorTitle, wxOK | wxICON_ERROR);
 	
 	for (unsigned int nID = 0; nID < MIDIOutputs->getPortCount(); nID++)
 			{
-				lbxMIDIOut->Append( MIDIOutputs->getPortName( nID));
+				lbxMIDIOut->Append( wxString::FromUTF8( MIDIOutputs->getPortName( nID)));
 
 if (nID == nDeviceID)
 	{

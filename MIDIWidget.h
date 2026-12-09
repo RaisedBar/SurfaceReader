@@ -329,149 +329,68 @@ void SetWidgetMode( Mode NewMode)
 	return;
 }
 
-// Validate input port
-bool IsValidInputPort( int nPortID, std::string strPortName)
-{
-// Test for a currently valid port ID
-if (nPortID == VP_PORT_ID)
-{
-	#ifdef __WINDOWS__ 
-return false;
-#else
-	return true;
-#endif
-}
-
-RtMidiIn * myMIDIIn = 0;	
-
-try
-	{
-		myMIDIIn = new RtMidiIn;
-
-		if ((nPortID < 0)
-			|| (nPortID > (int) myMIDIIn->getPortCount())
-			|| (myMIDIIn->getPortCount() == 0))
-{
-	delete myMIDIIn;
-		return false;
-}
-		else
-			{
-	delete myMIDIIn;
-		return true;
-}
-
-// Create an array with the character, c, and a null terminator 
-char buff[2] = { '\1', '\0' };
-std::string strOne( buff);
-std::string strEmpty( "");
-
-std::string strTempName = StripSpaces( strPortName);
-	strTempName = StripNonAlphaNums( strTempName);
-boost::replace_all(strTempName, strOne, strEmpty); 	
-	
-std::string strCurrentPortName = StripSpaces( myMIDIIn->getPortName( nPortID));
-strCurrentPortName = StripNonAlphaNums( strCurrentPortName);
-boost::replace_all(strCurrentPortName, strOne, strEmpty); 
-#ifdef __WINDOWS__ 
-// Remove trailing null
-strCurrentPortName = strCurrentPortName.substr( 0, strCurrentPortName.length() -1);
-#endif
-
-if (strTempName.compare( strCurrentPortName) == 0)
-	{
-		delete myMIDIIn;
-		return true;
-		}
-else
-{
-		delete myMIDIIn;
-return false;
-}
-}  // end try
-catch ( RtMidiError &error )
+// Port names
+// On Windows, RtMidi adds a space and the port's current number to each name, so that
+// identical devices get different names, for example "loopMIDI Port 2".
+// Remove that suffix so a port can still be recognised after Windows renumbers the ports.
+static std::string BaseMIDIPortName( const std::string & strName, int nPortID)
 {
 #ifdef __WINDOWS__
-OutputDebugStringA(error.what());
+if (nPortID >= 0)
+{
+std::string strSuffix = " " + std::to_string( nPortID);
+
+if ((strName.size() > strSuffix.size())
+	&& (strName.compare( strName.size() - strSuffix.size(), strSuffix.size(), strSuffix) == 0))
+{
+return strName.substr( 0, strName.size() - strSuffix.size());
+}
+}
 #endif
 
-		delete myMIDIIn;
-return false;
-}
+return strName;
 }
 
 
-// Validate output port
-bool IsValidOutputPort( int nPortID, std::string strPortName)
+// Find the current number of a saved port, matching it by name.
+// The saved number only decides between ports with the same name, such as two identical devices.
+// A surface saved without a port name falls back to the saved number.
+// Returns -1 if the port isn't available.
+static int FindMIDIPort( RtMidi & myMIDI, const std::string & strSavedName, int nSavedID)
 {
-// Test for a currently valid port ID
-if (nPortID == VP_PORT_ID)
-	{
-		#ifdef __WINDOWS__ 
-return false;
-#else
-		return true;
-#endif
-}
+unsigned int nCount = myMIDI.getPortCount();
 
-RtMidiOut * myMIDIOut = 0;
-
-try
-	{
-myMIDIOut = new RtMidiOut;	
-
-	if ((nPortID < 0) || (nPortID > (int) myMIDIOut->getPortCount())
-		|| (myMIDIOut->getPortCount() == 0))
+if (strSavedName.empty())
 {
-		delete myMIDIOut;
-return false;
-}
-	else
-		{
-	delete myMIDIOut;
-		return true;
-}
-
-// Create an array with the character, c, and a null terminator 
-char buff[2] = { '\1', '\0' };
-std::string strOne( buff);
-std::string strEmpty( "");
-
-std::string strTempName = StripSpaces( strPortName);
-	strTempName = StripNonAlphaNums( strTempName);
-boost::replace_all(strTempName, strOne, strEmpty); 	
-	
-	std::string strCurrentPortName = StripSpaces( myMIDIOut->getPortName( nPortID));
-strCurrentPortName = StripNonAlphaNums( strCurrentPortName);
-boost::replace_all(strCurrentPortName, strOne, strEmpty); 	
-		
-#ifdef __WINDOWS__ 
-// Remove trailing null
-strCurrentPortName = strCurrentPortName.substr( 0, strCurrentPortName.length() -1);
-#endif
-
-		if (strTempName.compare( strCurrentPortName) == 0)
+if ((nSavedID >= 0) && ((unsigned int) nSavedID < nCount))
 {
-		delete myMIDIOut;
-		return true;
+return nSavedID;
 }
-else
+
+return -1;
+}
+
+std::string strWanted = BaseMIDIPortName( strSavedName, nSavedID);
+int nFirstMatch = -1;
+
+for (unsigned int nID = 0; nID < nCount; nID++)
 {
-delete myMIDIOut;
-return false;
-}
-}  // end try
-	catch ( RtMidiError &error )
-	{
-#ifdef __WINDOWS__ 
- OutputDebugStringA( error.what());
-					#endif
-
-delete myMIDIOut;
-return false;
-		}
+if (BaseMIDIPortName( myMIDI.getPortName( nID), nID) == strWanted)
+{
+if ((int) nID == nSavedID)
+{
+return nSavedID;
 }
 
+if (nFirstMatch < 0)
+{
+nFirstMatch = nID;
+}
+}
+}
+
+return nFirstMatch;
+}
 
 //Open ports.
 
@@ -638,147 +557,141 @@ wxMessageBox( error.getMessage(),                wstrAppTitle, wxOK | wxICON_ERR
 }
 		
 	
-bool OpenHardwareThru( int nHardwareInID, int nHardwareOutID)
+// Find a saved port among the ports available now, and update its number and name to the current ones.
+// Returns false, with an explanation in vErrors, if the port isn't available.
+bool FindSavedPort( RtMidi * pMIDI, int & nPortID, std::string & strPortName, const std::string & strPortLabel, const std::string & strMenuPath)
 {
-bool blnResult = true;
-
-if (IsValidInputPort( nHardwareInID, strHardwareInPortName) == false) 
-	{
-std::string strOut = strHardwareInError; 
-strOut.append( strHardwareInPortName);
-vErrors.push_back( strOut);
-blnResult = false;
-}
-
-if (IsValidOutputPort( nHardwareOutID, strHardwareOutPortName) == false)
-	{
-std::string strOut = strHardwareOutError;
-strOut.append( strHardwareOutPortName);
-vErrors.push_back( strOut);			
-blnResult = false;
-}
-
-if (blnResult == false)
-	{
-		return blnResult;
-}
-
-nHardwareInPortID = nHardwareInID;
-		nHardwareOutPortID =nHardwareOutID;
-bool blnOutput, blnInput = true;
-
-		try
-			{
-			blnOutput = OpenHardwareOutput( nHardwareOutPortID);
-}
-catch ( RBException &myException)
-		{
-			#ifdef __WINDOWS__ 
-OutputDebugString( myException.what());
-					#endif
-
-std::string strOut = strHardwareOutError;
-strOut.append( strHardwareOutPortName);
-vErrors.push_back( strOut);			
-blnOutput = false;
-}  // end catch
-
-				try
-					{
-						blnInput = OpenHardwareInput( nHardwareInPortID);
-		}
-catch ( RBException &myException)
-		{
-									#ifdef __WINDOWS__ 
-			OutputDebugString( myException.what());
-			#endif
-			
-			std::string strOut = strHardwareInError;
-			strOut.append( strHardwareInPortName);
-			vErrors.push_back( strOut);			
-blnInput = false;
-}  // end catch
-	
-		if ((blnInput == false) || (blnOutput == false))
-			{
-				return false;
-		}
-		else
-			{
-				return true;
-		}
-}
-
-
-bool OpenDisplayThru( int nDisplayInID, int nDisplayOutID)
+#ifndef __WINDOWS__
+if (nPortID == VP_PORT_ID)
 {
-bool blnResult = true;
-	
-		if (IsValidInputPort( nDisplayInID, strDisplayInPortName) == false) 
-{
-	std::string strOut = strDisplayInError;
-	strOut.append( strDisplayInPortName);
-	vErrors.push_back( strOut);			
-blnResult = false;
+// SurfaceReader creates this virtual port itself
+return true;
 }
+#endif
 
-if (IsValidOutputPort( nDisplayOutID, strDisplayOutPortName) == false)
-{
-	std::string strOut = strDisplayOutError;
-	strOut.append( strDisplayOutPortName);
-	vErrors.push_back( strOut);
-blnResult = false;
-}
-
-if (blnResult == false)
-{
-		return blnResult;
-}
-
-	nDisplayInPortID = nDisplayInID;
-	nDisplayOutPortID =nDisplayOutID;
-bool blnInput, blnOutput;
-
-	try
-		{
-			blnOutput = OpenDisplayOutput( nDisplayOutPortID);
-}
-	catch ( RBException &myException)
-		{
-			#ifdef __WINDOWS__ 						
-	OutputDebugString( myException.what());
-			#endif
-
-std::string strOut = strDisplayOutError;
-strOut.append( strDisplayOutPortName);
-vErrors.push_back( strOut);
-blnResult = false;
-}  // end catch
+int nFoundID = -1;
 
 try
-					{
-						blnInput = OpenDisplayInput( nDisplayInPortID);
-		}
-catch ( RBException &myException)
-		{
-			#ifdef __WINDOWS__ 						
-			OutputDebugString( myException.what());
-			#endif
-			
-			std::string strOut = strDisplayInError;
-			strOut.append( strDisplayInPortName);
-			vErrors.push_back( strOut);
-					blnResult = false;
-		}  // end catch
-		
-if ((blnInput == false) || (blnOutput == false))
-	{
-		return false;
+{
+nFoundID = FindMIDIPort( *pMIDI, strPortName, nPortID);
+
+if (nFoundID >= 0)
+{
+nPortID = nFoundID;
+strPortName = pMIDI->getPortName( nFoundID);
+return true;
+}
+}
+catch ( RtMidiError &error )
+{
+vErrors.push_back( strPortLabel + strPortListError + error.getMessage());
+return false;
+}
+
+if (strPortName.empty())
+{
+vErrors.push_back( strPortLabel + strPortNotChosenError + strMenuPath + strFullStop);
 }
 else
-	{
-		return blnResult;
+{
+vErrors.push_back( strPortLabel + strQuote + BaseMIDIPortName( strPortName, nPortID) + strQuote
+	+ strPortNotFoundError + strMenuPath + strPortChooseAgain);
 }
+
+return false;
+}
+
+
+std::string PortOpenErrorMessage( const std::string & strPortLabel, const std::string & strPortName, int nPortID, const std::string & strMenuPath, const RBException & myException)
+{
+#ifdef __WINDOWS__
+OutputDebugString( myException.what());
+#endif
+
+std::string strOut = strPortLabel;
+
+if (nPortID != VP_PORT_ID)
+{
+strOut.append( strQuote + BaseMIDIPortName( strPortName, nPortID) + strQuote);
+}
+else
+{
+strOut.append( strVirtualPortName);
+}
+
+strOut.append( strPortOpenFailedError + strMenuPath + strPortChooseAgain);
+strOut.append( strPortErrorWas + std::string( wxString( myException.what()).ToUTF8().data()));
+return strOut;
+}
+
+
+// Open the hardware ports by name. Their numbers can change when devices are added or removed.
+bool OpenHardwareThru()
+{
+bool blnInput = FindSavedPort( m_HardwareMIDIIn, nHardwareInPortID, strHardwareInPortName, strHardwareInError, strHardwareMenuPath);
+bool blnOutput = FindSavedPort( m_HardwareMIDIOut, nHardwareOutPortID, strHardwareOutPortName, strHardwareOutError, strHardwareMenuPath);
+
+if ((blnInput == false) || (blnOutput == false))
+{
+return false;
+}
+
+try
+{
+blnOutput = OpenHardwareOutput( nHardwareOutPortID);
+}
+catch ( RBException &myException)
+{
+vErrors.push_back( PortOpenErrorMessage( strHardwareOutError, strHardwareOutPortName, nHardwareOutPortID, strHardwareMenuPath, myException));
+blnOutput = false;
+}
+
+try
+{
+blnInput = OpenHardwareInput( nHardwareInPortID);
+}
+catch ( RBException &myException)
+{
+vErrors.push_back( PortOpenErrorMessage( strHardwareInError, strHardwareInPortName, nHardwareInPortID, strHardwareMenuPath, myException));
+blnInput = false;
+}
+
+return (blnInput && blnOutput);
+}
+
+
+// Open the display ports by name. Their numbers can change when devices are added or removed.
+bool OpenDisplayThru()
+{
+bool blnInput = FindSavedPort( m_DisplayMIDIIn, nDisplayInPortID, strDisplayInPortName, strDisplayInError, strDisplayMenuPath);
+bool blnOutput = FindSavedPort( m_DisplayMIDIOut, nDisplayOutPortID, strDisplayOutPortName, strDisplayOutError, strDisplayMenuPath);
+
+if ((blnInput == false) || (blnOutput == false))
+{
+return false;
+}
+
+try
+{
+blnOutput = OpenDisplayOutput( nDisplayOutPortID);
+}
+catch ( RBException &myException)
+{
+vErrors.push_back( PortOpenErrorMessage( strDisplayOutError, strDisplayOutPortName, nDisplayOutPortID, strDisplayMenuPath, myException));
+blnOutput = false;
+}
+
+try
+{
+blnInput = OpenDisplayInput( nDisplayInPortID);
+}
+catch ( RBException &myException)
+{
+vErrors.push_back( PortOpenErrorMessage( strDisplayInError, strDisplayInPortName, nDisplayInPortID, strDisplayMenuPath, myException));
+blnInput = false;
+}
+
+return (blnInput && blnOutput);
 }
 	
 		
