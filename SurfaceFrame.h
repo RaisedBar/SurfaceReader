@@ -113,6 +113,7 @@ bool OpenSurfacePorts( SurfacePointer pMySurface);
 		void CloseSurfacePorts(SurfacePointer pMySurface);
 std::string GetPortErrorReport(SurfacePointer pMySurface);
 std::vector <SurfaceRoute> OtherSurfaceRoutes( SurfacePointer pMySurface);
+void OnSurfaceResumeForwarding( wxCommandEvent& event);
 		void OpenAllSurfaces();
 		void CloseAllSurfaces();
 

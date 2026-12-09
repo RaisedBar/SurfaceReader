@@ -281,8 +281,13 @@ MIDISurface(SurfaceFrame * parent, ActiveProduct apProduct, SurfaceParameters * 
 void FlushLog();
 void AnalyseDisplayMessage(std::vector <unsigned char> vBytes);
 void AnalyseHardwareMessage(std::vector <unsigned char> vBytes);
-void SendHardwareMessage( std::vector <unsigned char> * pMessage);
-void SendDisplayMessage( std::vector <unsigned char> * pMessage);
+void SendHardwareMessage( std::vector <unsigned char> * pMessage, int nGeneration = 0);
+void SendDisplayMessage( std::vector <unsigned char> * pMessage, int nGeneration = 0);
+
+// MIDI loop protection
+bool CheckReceivedMessage( const std::vector <unsigned char> & vMessage, MIDILoopGuard::Path myPath, int & nGeneration);
+bool IsForwardingPaused();
+void ResumeForwarding();
 
 std::string GetSurfaceID();
 			std::wstring GetSurfaceName();
@@ -422,6 +427,9 @@ boost::shared_ptr<AppCollection> pMyApps;
 // Message buffering
 std::vector <unsigned char> vHardwareBuffer, vDisplayBuffer;
 unsigned int nHardwareMessages, nDisplayMessages;
+
+// Pauses forwarding when MIDI messages loop back
+MIDILoopGuard myLoopGuard;
 };  // end of class
 
 // Set the class version for serialisation

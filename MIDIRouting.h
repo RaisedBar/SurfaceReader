@@ -13,6 +13,9 @@
 
 #pragma once
 
+#include <chrono>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -207,5 +210,172 @@ strOut.append( strProblem);
 
 return strOut;
 }
+
+
+// Detects MIDI loops while SurfaceReader is running.
+//
+// Every message SurfaceReader passes on is remembered for a moment. A message that arrives
+// identical to one SurfaceReader sent within that moment is treated as the same message coming
+// back, one generation later. Normal feedback stops after one return: a button press goes to the
+// DAW, and the message lighting its LED comes back once, then goes to the controller, which
+// doesn't send it back. In a loop the same message keeps coming back and its generation keeps
+// rising. A flood of messages, far more than a control surface sends, also counts as a loop.
+//
+// Which way a message came back matters. Sent to the DAW on the hardware output and back on the
+// display input is normal feedback, which can take a while, so it counts for longer.
+// Any other return never happens in a working setup: a port echoing straight back, or the
+// controller sending back what it was sent. Every loop has at least one of those, and through a
+// virtual port or a cable they come back within a few milliseconds. So they only count when that
+// fast, which a person tapping a button, or a DAW repeating a meter level, can't keep doing.
+//
+// The guard is shared by a surface's two input callbacks, which can run on different threads.
+class MIDILoopGuard
+{
+public:
+typedef std::chrono::steady_clock Clock;
+
+// A surface's two paths: controller to DAW, and DAW to controller
+enum Path
+{
+HardwarePath,
+DisplayPath
+};
+
+enum Verdict
+{
+Forward,     // Pass the message on as usual
+Ignore,      // Forwarding is paused: drop the message
+LoopFound,   // This message showed a loop: forwarding is now paused
+FloodFound   // This message showed a flood: forwarding is now paused
+};
+
+// How soon a message must come back to count: normal DAW feedback, and any other route.
+// Then how many returns make a loop, and how many messages a second make a flood.
+static constexpr std::chrono::milliseconds FEEDBACK_WINDOW{ 100 };
+static constexpr std::chrono::milliseconds ECHO_WINDOW{ 8 };
+static const int GENERATION_LIMIT = 16;
+static const int FLOOD_LIMIT = 3000;
+static const size_t HISTORY_LIMIT = 256;
+
+MIDILoopGuard()
+	: blnPaused( false),
+	nFloodCount( 0)
+{}
+
+// Call for every message received on a path's input, before passing it on.
+// nGeneration is set to the number of times this message has come back; pass it to Sent.
+Verdict Received( const std::vector <unsigned char> & vMessage, Path myPath, Clock::time_point tNow, int & nGeneration)
+{
+std::lock_guard <std::mutex> myLock( myMutex);
+nGeneration = 0;
+
+if (blnPaused)
+{
+return Ignore;
+}
+
+if ((nFloodCount == 0) || (tNow - tFloodStart >= std::chrono::seconds( 1)))
+{
+tFloodStart = tNow;
+nFloodCount = 0;
+}
+
+if (++nFloodCount > FLOOD_LIMIT)
+{
+blnPaused = true;
+return FloodFound;
+}
+
+if (IsTracked( vMessage) == false)
+{
+return Forward;
+}
+
+Prune( tNow);
+
+for (auto it = vHistory.rbegin(); it != vHistory.rend(); ++it)
+{
+bool blnFeedback = ((it->myPath == HardwarePath) && (myPath == DisplayPath));
+Clock::duration tWindow = blnFeedback ? Clock::duration( FEEDBACK_WINDOW) : Clock::duration( ECHO_WINDOW);
+
+if ((tNow - it->tSent <= tWindow) && (it->vBytes == vMessage))
+{
+nGeneration = it->nGeneration + 1;
+break;
+}
+}
+
+if (nGeneration >= GENERATION_LIMIT)
+{
+blnPaused = true;
+return LoopFound;
+}
+
+return Forward;
+}
+
+// Call after passing a message on through a path's output, with the generation Received gave it.
+void Sent( const std::vector <unsigned char> & vMessage, Path myPath, Clock::time_point tNow, int nGeneration)
+{
+if (IsTracked( vMessage) == false)
+{
+return;
+}
+
+std::lock_guard <std::mutex> myLock( myMutex);
+Prune( tNow);
+vHistory.push_back( SentMessage{ vMessage, myPath, tNow, nGeneration });
+
+if (vHistory.size() > HISTORY_LIMIT)
+{
+vHistory.pop_front();
+}
+}
+
+bool IsPaused()
+{
+std::lock_guard <std::mutex> myLock( myMutex);
+return blnPaused;
+}
+
+// Start passing messages on again, forgetting what was sent before.
+void Resume()
+{
+std::lock_guard <std::mutex> myLock( myMutex);
+blnPaused = false;
+nFloodCount = 0;
+vHistory.clear();
+}
+
+private:
+struct SentMessage
+{
+std::vector <unsigned char> vBytes;
+Path myPath;
+Clock::time_point tSent;
+int nGeneration;
+};
+
+// Real-time messages such as clock and active sensing are sent independently by both
+// the controller and the DAW, so identical ones don't mean a message came back.
+static bool IsTracked( const std::vector <unsigned char> & vMessage)
+{
+return ((vMessage.empty() == false) && (vMessage[ 0] < MIDI_REALTIME));
+}
+
+void Prune( Clock::time_point tNow)
+{
+while ((vHistory.empty() == false) && (tNow - vHistory.front().tSent > FEEDBACK_WINDOW))
+{
+vHistory.pop_front();
+}
+}
+
+std::mutex myMutex;
+bool blnPaused;
+int nFloodCount;
+Clock::time_point tFloodStart;
+std::deque <SentMessage> vHistory;
+};
 
 #endif  // MIDI_ROUTING_H

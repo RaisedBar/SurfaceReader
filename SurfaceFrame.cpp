@@ -281,6 +281,7 @@ EditMenu->Append( ID_EditCloneAppConfig, wstrEditCloneAppConfig);
 SurfaceMenu->Append( ID_SurfaceAdd, wstrSurfaceAdd);
 SurfaceMenu->Append( ID_SurfaceLoadAppConfig, wstrSurfaceLoadAppConfig);
 SurfaceMenu->Append( ID_SurfaceDisplayReport, wstrSurfaceDisplayReport);
+SurfaceMenu->Append( ID_SurfaceResumeForwarding, wstrSurfaceResumeForwarding);
 
 SurfaceMenu->AppendSeparator();
 	
@@ -443,6 +444,37 @@ wxMessageBox( wxString::FromUTF8( strMessage), wstrMIDILoopTitle, wxOK | wxICON_
 }
 
 
+// Resume forwarding for every surface that paused it because of a MIDI loop
+void SurfaceFrame::OnSurfaceResumeForwarding( wxCommandEvent& event)
+{
+std::wstring wstrResumed;
+
+for (SurfacePointer pSurface : SurfacePointers)
+{
+if (pSurface->IsForwardingPaused())
+{
+pSurface->ResumeForwarding();
+
+if (wstrResumed.empty() == false)
+{
+wstrResumed.append( L", ");
+}
+
+wstrResumed.append( pSurface->GetSurfaceName());
+}
+}
+
+if (wstrResumed.empty())
+{
+wxMessageBox( wstrForwardingNotPaused, wstrForwardingResumedTitle, wxOK | wxICON_INFORMATION);
+}
+else
+{
+wxMessageBox( wstrForwardingResumed + wstrResumed + L".", wstrForwardingResumedTitle, wxOK | wxICON_INFORMATION);
+}
+}
+
+
 std::vector <SurfaceRoute> SurfaceFrame::OtherSurfaceRoutes( SurfacePointer pMySurface)
 {
 std::vector <SurfaceRoute> vRoutes;
@@ -472,6 +504,9 @@ std::string strMessage = strLoopPortsNotOpenedStart + strName + strLoopPortsNotO
 wxMessageBox( wxString::FromUTF8( strMessage), wstrMIDILoopTitle, wxOK | wxICON_ERROR);
 return false;
 }
+
+// New ports start without any loop history
+pMySurface->ResumeForwarding();
 
 bool blnResult = true;
 std::string strErrors;
@@ -2951,6 +2986,7 @@ EVT_MENU(ID_SurfaceProtocolProperties,  SurfaceFrame::OnSurfaceProtocolPropertie
 EVT_MENU(ID_SurfaceDelayProperties,  SurfaceFrame::OnSurfaceDelayProperties)
 EVT_MENU( ID_SurfaceRename, SurfaceFrame::OnSurfaceRename)    	
 EVT_MENU( ID_SurfaceRemove, SurfaceFrame::OnSurfaceRemove)    	
+EVT_MENU( ID_SurfaceResumeForwarding, SurfaceFrame::OnSurfaceResumeForwarding)
 EVT_MENU( ID_SurfaceDisplayReport, SurfaceFrame::OnSurfaceReport)    	
 
 EVT_MENU( ID_SurfaceModeLive,                 SurfaceFrame::OnSurfaceModeLive)
